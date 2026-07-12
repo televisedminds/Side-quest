@@ -349,6 +349,7 @@ if(SET.bankStart==null)SET.bankStart=10000;
 if(!SET.cur)SET.cur="\u0e3f";
 if(SET.kellyFrac==null)SET.kellyFrac=0.25;
 if(SET.maxStakePct==null)SET.maxStakePct=5;
+if(SET.marketTrust==null)SET.marketTrust=0.5;
 var EXC=lsGet("valev7_exc")||{};              // pid -> {rowKey:1} excluded rows
 var MAN=lsGet("valev71_man")||{};             // pid -> [manual scrim rows]
 var OMAP=lsGet("valev719_omap")||{};          // matchId -> {normOcrName: pid} manual name fixes
@@ -1417,24 +1418,72 @@ function mmStoredOdds(market,scope,sel,line){
     if(!hit||r.odds>hit.odds)hit=r;   // best price across books
   });
   return hit;}
+/* client mirror of engine_odds: de-vig the stored two-way prices, then temper
+   the model toward the sharp fair so the board's EV matches the autopilot's */
+function mmMktTrust(){return (SET.marketTrust==null?0.5:SET.marketTrust);}
+function _lg(p){p=Math.min(1-1e-6,Math.max(1e-6,p));return Math.log(p/(1-p));}
+function _sg(x){return 1/(1+Math.exp(-x));}
+function mmTemper(pModel,pSharp){
+  if(pSharp==null)return pModel;var mt=mmMktTrust();if(mt<=0)return pModel;
+  return _sg(_lg(pModel)+mt*(_lg(pSharp)-_lg(pModel)));}
+function mmBestOdds(market,scope,sel,line){
+  var r=mmStoredOdds(market,scope,sel,line);return r?r.odds:null;}
+var _MM_FAIR=null,_MM_FAIR_AT=null;
+function mmFairMap(){
+  if(_MM_FAIR&&_MM_FAIR_AT===MM.odds)return _MM_FAIR;
+  var fair={},rows=(MM.odds&&MM.odds.rows)||[];
+  function dv(oa,ob){if(!oa||!ob)return null;var ia=1/oa,ib=1/ob;return ia/(ia+ib);}
+  function best(mkt,sc,sel,line,team){
+    var b=null;rows.forEach(function(r){
+      if(r.market!==mkt||(r.scope||"match")!==sc||r.sel!==sel)return;
+      if(String(r.line==null?"":+r.line)!==String(line==null?"":+line))return;
+      if(team!==undefined&&(r.team||null)!==team)return;
+      if(!b||r.odds>b)b=r.odds;});return b;}
+  rows.forEach(function(r){
+    var mkt=r.market,sc=r.scope||"match",sel=r.sel,line=r.line;
+    if((mkt==="moneyline"||mkt==="map_winner")&&sel==="A"){
+      var pa=dv(best(mkt,sc,"A",null),best(mkt,sc,"B",null));
+      if(pa!=null){fair[mmKey(mkt,sc,"A",null)]=pa;fair[mmKey(mkt,sc,"B",null)]=1-pa;}
+    }else if((mkt==="total_maps"||mkt==="round_total")&&sel==="over"){
+      var po=dv(best(mkt,sc,"over",line),best(mkt,sc,"under",line));
+      if(po!=null){fair[mmKey(mkt,sc,"over",line)]=po;fair[mmKey(mkt,sc,"under",line)]=1-po;}
+    }else if(mkt==="team_rounds"&&sel==="over"){
+      var pt=dv(best(mkt,sc,"over",line,r.team||null),best(mkt,sc,"under",line,r.team||null));
+      if(pt!=null){fair[mmKey(mkt,sc,"over",line)+"|"+(r.team||"")]=pt;fair[mmKey(mkt,sc,"under",line)+"|"+(r.team||"")]=1-pt;}
+    }else if((mkt==="map_handicap"||mkt==="round_handicap")&&sel==="A"&&line!=null){
+      var ph=dv(best(mkt,sc,"A",line),best(mkt,sc,"B",-line));
+      if(ph!=null){fair[mmKey(mkt,sc,"A",line)]=ph;fair[mmKey(mkt,sc,"B",-line)]=1-ph;}}
+  });
+  _MM_FAIR=fair;_MM_FAIR_AT=MM.odds;return fair;}
+function mmFairOf(row){
+  var f=mmFairMap();
+  if(row.market==="team_rounds")return f[mmKey(row.market,row.scope,row.sel,row.line)+"|"+(row.team||"")];
+  return f[mmKey(row.market,row.scope,row.sel,row.line)];}
+function mmUsedP(row){return mmTemper(row.p,mmFairOf(row));}
 function mmRowHTML(row){
   var key=mmKey(row.market,row.scope,row.sel,row.line);
   var stored=mmStoredOdds(row.market,row.scope,row.sel,row.line);
   var typed=MM.in[key];
   var oddsStr=(typed!==undefined&&typed!=="")?typed:(stored?String(stored.odds):"");
   var o=parseOdds(oddsStr);
-  var ev=o?calcEV(row.p,o):null;
-  var fair=row.p>0?(1/row.p):null;
+  var sharp=mmFairOf(row);
+  var pUsed=mmTemper(row.p,sharp);
+  var ev=o?calcEV(pUsed,o):null;
+  var fair=pUsed>0?(1/pUsed):null;
   var evTxt="";
   if(o){
-    var sg=sugStake(row.p,o);
+    var sg=sugStake(pUsed,o);
     evTxt='<span style="color:'+evCol(ev)+';font-weight:800">'+evS(ev)+'</span>'+
       (ev>0.03?' <span style="color:var(--dim)">· stake '+fmtMoney(sg.amt)+'</span>':'');
   }else if(fair){
     evTxt='<span style="color:var(--dim)">fair '+fair.toFixed(2)+'</span>';}
+  var pShow=(sharp!=null&&Math.abs(pUsed-row.p)>0.005)
+    ? 'model <b>'+pctS(row.p,0)+'</b>→<b>'+pctS(pUsed,0)+'</b>'
+    : 'model <b>'+pctS(row.p,1)+'</b>';
   return '<div class="sugg-row" style="padding:7px 0">'+
     '<div class="sugleft" style="min-width:150px"><span class="who" style="font-size:11.5px">'+esc(row.label)+'</span>'+
-      '<div class="thr">model <b>'+pctS(row.p,1)+'</b>'+(row.conf?' · <span style="color:'+confCol(row.conf)+'">'+esc(row.conf)+'</span>':'')+
+      '<div class="thr">'+pShow+(row.conf?' · <span style="color:'+confCol(row.conf)+'">'+esc(row.conf)+'</span>':'')+
+      (sharp!=null?' · <span style="color:var(--dim)">sharp '+pctS(sharp,0)+'</span>':'')+
       (row.note?' · <span style="color:var(--amber)">'+esc(row.note)+'</span>':'')+
       (stored&&!typed?' · <span style="color:var(--cyan)">'+esc(stored.book||"book")+' '+(+stored.odds).toFixed(2)+'</span>':'')+'</div></div>'+
     '<div class="sgin"><input data-mmin="'+esc(key)+'" value="'+esc(oddsStr)+'" placeholder="odds" style="width:64px">'+
@@ -1446,9 +1495,10 @@ function mmBuildRows(){
   var t=M.teams,s=M.series||{},bo=M.best_of||3;
   var rows=[];
   function push(group,label,market,scope,sel,line,p,conf,note){
-    if(p==null)return;
-    rows.push({group:group,label:label,market:market,scope:scope,sel:sel,line:line,
-      p:Math.min(0.99,Math.max(0.01,p)),conf:conf||M.conf,note:note||null});}
+    if(p==null)return null;
+    var r={group:group,label:label,market:market,scope:scope,sel:sel,line:line,
+      p:Math.min(0.99,Math.max(0.01,p)),conf:conf||M.conf,note:note||null};
+    rows.push(r);return r;}
   push("match","WIN — "+t[0],"moneyline","match","A",null,s.p_match);
   push("match","WIN — "+t[1],"moneyline","match","B",null,1-s.p_match);
   var tm=s.total_maps||{};
@@ -1481,20 +1531,29 @@ function mmBuildRows(){
     [-4.5,-2.5,-1.5,1.5,2.5,4.5].forEach(function(l){
       var pa=parseFloat((pm.round_hcap||{})[String(l)]);
       if(isNaN(pa))return;
-      push(g,t[0]+" "+(l>0?"+":"")+l+" rounds (map "+(i+1)+")","round_handicap",sc,"A",l,pa,pm.conf,note);});
+      push(g,t[0]+" "+(l>0?"+":"")+l+" rounds (map "+(i+1)+")","round_handicap",sc,"A",l,pa,pm.conf,note);
+      var pb=1-parseFloat((pm.round_hcap||{})[String(-l)]);
+      if(!isNaN(pb))push(g,t[1]+" "+(l>0?"+":"")+l+" rounds (map "+(i+1)+")","round_handicap",sc,"B",l,pb,pm.conf,note);});
+    // team round totals (books price these; Pinnacle gives o/u per team)
+    [11.5,12.5].forEach(function(l){
+      var pa=parseFloat((pm.team_rounds||{})[String(l)]);
+      if(!isNaN(pa)){var rA=push(g,t[0]+" rounds OVER "+l+" (map "+(i+1)+")","team_rounds",sc,"over",l,pa,pm.conf,note);if(rA)rA.team="A";
+        var rAu=push(g,t[0]+" rounds UNDER "+l+" (map "+(i+1)+")","team_rounds",sc,"under",l,1-pa,pm.conf,note);if(rAu)rAu.team="A";}
+      var pbv=parseFloat((pm.team_rounds_b||{})[String(l)]);
+      if(!isNaN(pbv)){var rB=push(g,t[1]+" rounds OVER "+l+" (map "+(i+1)+")","team_rounds",sc,"over",l,pbv,pm.conf,note);if(rB)rB.team="B";
+        var rBu=push(g,t[1]+" rounds UNDER "+l+" (map "+(i+1)+")","team_rounds",sc,"under",l,1-pbv,pm.conf,note);if(rBu)rBu.team="B";}});
     push(g,"Map "+(i+1)+" pistol R1 — "+t[0],"pistol",sc,"A",null,pm.p_pistol,"LOW",note);
     push(g,"Map "+(i+1)+" pistol R1 — "+t[1],"pistol",sc,"B",null,1-pm.p_pistol,"LOW",note);
     push(g,"Map "+(i+1)+" OVERTIME yes","overtime",sc,"yes",null,pm.p_ot,"LOW",note);
     push(g,"Map "+(i+1)+" OVERTIME no","overtime",sc,"no",null,1-pm.p_ot,"LOW",note);});
-  // hot list: rows with known odds and EV >= 3%
+  // hot list: rows with known odds and tempered EV >= 3%
   var hot=[];
   rows.forEach(function(r){
-    var key=mmKey(r.market,r.scope,r.sel,r.line);
     var stored=mmStoredOdds(r.market,r.scope,r.sel,r.line);
-    var typed=MM.in[key];
+    var typed=MM.in[mmKey(r.market,r.scope,r.sel,r.line)];
     var o=parseOdds((typed!==undefined&&typed!=="")?typed:(stored?String(stored.odds):""));
-    if(!o)return;
-    var ev=calcEV(r.p,o);
+    if(!o||o>4.5)return;               // skip longshot tails, like the autopilot
+    var ev=calcEV(mmUsedP(r),o);
     if(ev!=null&&ev>=0.03&&(r.conf==="HIGH"||r.conf==="MEDIUM"))hot.push({row:r,ev:ev,odds:o});});
   hot.sort(function(a,b){return b.ev-a.ev;});
   return{rows:rows,hot:hot};}
@@ -1519,6 +1578,15 @@ function matchModelHTML(){
       '🎯 PRICE MATCH MARKETS — fetch both teams’ round-level data & price everything')+'</button>';
     return html;}
   var M=MM.model,t=M.teams,built=mmBuildRows();
+  // auto-odds status — what loaded itself, no paste required
+  var os=M.odds_status||{},oddsN=(MM.odds&&MM.odds.rows)?MM.odds.rows.length:0;
+  var srcBits=[];
+  if(os.pinnacle)srcBits.push('Pinnacle '+(/error|no /.test(os.pinnacle)?'<span style="color:var(--amber)">'+esc(os.pinnacle)+'</span>':'✓ '+esc(os.pinnacle)));
+  if(os.vlr_embed)srcBits.push('vlr books ✓ '+esc(os.vlr_embed));
+  html+='<div class="banner info" style="margin-bottom:10px">'+
+    (oddsN?('⚡ <b>'+oddsN+' live odds auto-loaded</b> — '+(srcBits.join(' · ')||'stored')+'. EV below is tempered toward the sharp price. Paste your own book on top anytime.')
+          :('No auto-odds matched yet'+(srcBits.length?' ('+srcBits.join(' · ')+')':'')+'. Paste the book’s page in the box above, or set an odds URL in the AUTO tab.'))+
+    '</div>';
   // team profiles
   html+='<div class="evgrid">'+teamRoundCardHTML((M.profiles||[])[0])+teamRoundCardHTML((M.profiles||[])[1])+'</div>';
   // headline
@@ -1581,8 +1649,9 @@ function bindMatchModel(){
       var el=document.querySelector('[data-mmev="'+CSS.escape(inp.dataset.mmin)+'"]');
       if(!row||!el)return;
       var o=parseOdds(inp.value);
-      if(!o){el.innerHTML='<span style="color:var(--dim)">fair '+(1/row.p).toFixed(2)+'</span>';return;}
-      var ev=calcEV(row.p,o),sg=sugStake(row.p,o);
+      var pu=mmUsedP(row);
+      if(!o){el.innerHTML='<span style="color:var(--dim)">fair '+(1/pu).toFixed(2)+'</span>';return;}
+      var ev=calcEV(pu,o),sg=sugStake(pu,o);
       el.innerHTML='<span style="color:'+evCol(ev)+';font-weight:800">'+evS(ev)+'</span>'+(ev>0.03?' <span style="color:var(--dim)">· stake '+fmtMoney(sg.amt)+'</span>':'');
       var lg=document.querySelector('[data-mmlog="'+CSS.escape(inp.dataset.mmin)+'"]');
       if(lg)lg.disabled=false;};});
@@ -1595,11 +1664,11 @@ function bindMatchModel(){
       var typed=MM.in[key];
       var o=parseOdds((typed!==undefined&&typed!=="")?typed:(stored?String(stored.odds):""));
       if(!o)return;
-      var sg=sugStake(row.p,o);
+      var pu=mmUsedP(row),sg=sugStake(pu,o);
       addBet({player:row.label,side:row.market.toUpperCase().replace("_"," "),line:row.line!=null?row.line:"",
         map:row.scope!=="match"?row.scope:"",agent:"",match:currentMatchLabel(),
-        book:(stored&&!typed)?(stored.book||""):"",odds:o,stake:sg.amt,modelP:row.p,
-        evPct:calcEV(row.p,o),conf:row.conf});
+        book:(stored&&!typed)?(stored.book||""):"",odds:o,stake:sg.amt,modelP:pu,
+        evPct:calcEV(pu,o),conf:row.conf});
       b.textContent="✓ logged";b.disabled=true;};});}
 
 /* ═══════════════ v8 — AUTOPILOT TAB ═══════════════ */
@@ -1621,6 +1690,13 @@ function renderAuto(m){
     '<div class="stat"><div class="sk">Matches priced</div><div class="sv">'+(st.matches||[]).length+'</div></div></div>';
   if(d.last_error)html+='<div class="errbox">last scan error: '+esc(d.last_error)+'</div>';
   if(AUTO.msg)html+='<div class="banner info">'+esc(AUTO.msg)+'</div>';
+  // odds sources status
+  var ps=st.provider_status||{};
+  var pinN=(ps.pinnacle&&ps.pinnacle.ok)?ps.pinnacle.matchups:null;
+  html+='<div class="banner '+((ps.pinnacle&&ps.pinnacle.ok)?'info':'warn')+'" style="margin-bottom:10px">'+
+    '<b>Odds sources:</b> Pinnacle '+((ps.pinnacle&&ps.pinnacle.ok)?('✓ live ('+pinN+' Valorant matchups)'):(ps.pinnacle?('<span style="color:var(--amber)">'+esc(ps.pinnacle.detail||"offline")+'</span>'):'—'))+
+    ' · vlr-embedded books ✓ (auto) · custom URL '+((cfg.providers||{}).custom_url?'✓ set':'—')+
+    '. These feed signals with zero copying on your side.</div>';
   // config
   html+='<div class="box"><span class="lbl">SETTINGS (saved on the engine — apply on every scan)</span>';
   html+='<div class="g3" style="margin-top:8px">'+
@@ -1632,6 +1708,13 @@ function renderAuto(m){
     '<div><div class="lbl">min trust</div><select id="ap-conf"><option'+(cfg.min_conf==="MEDIUM"?" selected":"")+'>MEDIUM</option><option'+(cfg.min_conf==="HIGH"?" selected":"")+'>HIGH</option></select></div>'+
     '<div><div class="lbl">tiers scanned</div><div style="display:flex;gap:8px;flex-wrap:wrap;padding-top:6px">'+["EWC","VCT","CHL","GC"].map(function(tr){
       return '<label style="font-size:11px"><input type="checkbox" data-aptier="'+tr+'" style="width:auto"'+((cfg.tiers||[]).indexOf(tr)>-1?" checked":"")+'> '+tr+'</label>';}).join("")+'</div></div></div>';
+  html+='<div class="g3">'+
+    '<div><div class="lbl">market trust (respect the sharp book)</div><select id="ap-mt">'+
+      [["0","0 — pure model (aggressive)"],["0.35","0.35 — lean model"],["0.5","0.5 — balanced (default)"],["0.65","0.65 — lean market"],["0.8","0.8 — respect market (safe)"]].map(function(x){return '<option value="'+x[0]+'"'+(Math.abs((+x[0])-(cfg.market_trust==null?0.5:cfg.market_trust))<0.01?" selected":"")+'>'+x[1]+'</option>';}).join("")+'</select></div>'+
+    '<div><div class="lbl">max odds (skip longshots)</div><select id="ap-mo">'+[["3","3.0"],["4.5","4.5 (default)"],["6","6.0"],["100","no cap"]].map(function(x){return '<option value="'+x[0]+'"'+(Math.abs((+x[0])-(cfg.max_odds||4.5))<0.01?" selected":"")+'>'+x[1]+'</option>';}).join("")+'</select></div>'+
+    '<div><div class="lbl">auto odds sources</div><div style="display:flex;gap:10px;flex-wrap:wrap;padding-top:6px">'+
+      '<label style="font-size:11px"><input type="checkbox" id="ap-pin" style="width:auto"'+(cfg.use_pinnacle!==false?" checked":"")+'> Pinnacle</label>'+
+      '<label style="font-size:11px"><input type="checkbox" id="ap-vlr" style="width:auto"'+(cfg.use_vlr_odds!==false?" checked":"")+'> vlr books</label></div></div></div>';
   html+='<div class="g2">'+
     '<div><div class="lbl">Telegram bot token (via @BotFather)</div><input id="ap-tgt" placeholder="123456:ABC…" value="'+esc((cfg.notify||{}).telegram_token||"")+'"></div>'+
     '<div><div class="lbl">Telegram chat id</div><input id="ap-tgc" placeholder="e.g. 123456789" value="'+esc((cfg.notify||{}).telegram_chat||"")+'"></div></div>';
@@ -1649,14 +1732,16 @@ function renderAuto(m){
   var q=st.queue||[];
   if(!q.length)html+='<div class="empty">Nothing EV+ found yet. It fills as scans see odds (paste some, or configure the odds URL).</div>';
   else{
-    html+='<div style="overflow-x:auto"><table class="btable"><tr><th>match</th><th>market</th><th>pick</th><th>odds</th><th>model</th><th>EV</th><th>trust</th><th>stake</th><th></th></tr>';
+    html+='<div style="overflow-x:auto"><table class="btable"><tr><th>match</th><th>market</th><th>pick</th><th>odds</th><th>model→used</th><th>sharp</th><th>EV</th><th>trust</th><th>stake</th><th></th></tr>';
     q.forEach(function(r,i){
       var stake=Math.round((r.kelly||0)*bankNow());
+      var pShow=pctS(r.model_p,0)+(r.used_p!=null&&Math.abs(r.used_p-r.model_p)>0.005?'→'+pctS(r.used_p,0):'');
       html+='<tr><td style="color:var(--white)">'+esc(r.match)+'<br><span style="color:var(--dim);font-size:9px">'+esc(r.event||"")+' · '+(r.ts?fmtDT(r.ts):"")+'</span></td>'+
         '<td>'+esc(r.market)+(r.scope!=="match"?" · "+esc(r.scope):"")+(r.note?'<br><span style="color:var(--amber);font-size:9px">'+esc(r.note)+'</span>':'')+'</td>'+
         '<td style="color:var(--white);font-weight:700">'+esc(r.sel_label)+(r.line!=null?" "+(r.line>0?"+":"")+r.line:"")+'</td>'+
         '<td>'+(+r.odds).toFixed(2)+'<br><span style="color:var(--dim);font-size:9px">'+esc(r.book||"")+'</span></td>'+
-        '<td>'+pctS(r.model_p,1)+'</td>'+
+        '<td>'+pShow+'</td>'+
+        '<td style="color:var(--dim)">'+(r.book_fair!=null?pctS(r.book_fair,0):"—")+'</td>'+
         '<td style="color:'+evCol(r.ev)+';font-weight:800">'+evS(r.ev)+'</td>'+
         '<td style="color:'+confCol(r.conf)+'">'+esc(r.conf)+'</td>'+
         '<td>'+fmtMoney(stake)+'</td>'+
@@ -1670,8 +1755,12 @@ function renderAuto(m){
     var patch={enabled:$("ap-en").value==="1",interval_min:+($("ap-int").value)||12,
       lookahead_h:+($("ap-look").value)||30,min_ev:+($("ap-ev").value)||0.03,
       min_conf:$("ap-conf").value,tiers:tiers,
+      market_trust:+($("ap-mt").value),max_odds:+($("ap-mo").value)||4.5,
+      use_pinnacle:$("ap-pin").checked,use_vlr_odds:$("ap-vlr").checked,
       notify:{telegram_chat:$("ap-tgc").value.trim(),discord_url:$("ap-dc").value.trim()},
       providers:{custom_url:$("ap-cu").value.trim()}};
+    // keep the board's client-side tempering in sync with the engine setting
+    SET.marketTrust=+($("ap-mt").value);lsSet("valev71_set",SET);
     var tok=$("ap-tgt").value.trim();
     if(tok&&tok.indexOf("…")===-1)patch.notify.telegram_token=tok;
     try{await apiPost("/api/autopilot/config",patch);AUTO.msg="saved ✓";}

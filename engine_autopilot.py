@@ -29,6 +29,7 @@ import traceback
 import engine_markets as MK
 import engine_odds as OD
 import engine_notify as NT
+import engine_providers as PV
 
 DEFAULT_CFG = {
     "enabled": False,
@@ -39,7 +40,15 @@ DEFAULT_CFG = {
     "prefetch_players": True,    # also warm player logs for the kill-prop board
     "min_ev": 0.03,
     "min_conf": "MEDIUM",        # MEDIUM or HIGH gate for the queue
+    "max_odds": 4.5,             # skip longshot tails (implied <22%): model noisy,
+                                 # sharp books sharpest there — apparent edge is usually error
+    "sharp_flag_pp": 8,          # flag when the model disagrees with the sharp
+                                 # book by more than this (pp) on a 2-way market
+    "market_trust": 0.5,         # regress model->sharp-fair by this much before
+                                 # pricing EV (0 = pure model, 1 = never fight the book)
     "kelly_frac": 0.25,
+    "use_pinnacle": True,        # auto-pull Pinnacle's public odds board (every market)
+    "use_vlr_odds": True,        # use the sponsor moneylines vlr embeds (free)
     "providers": {"custom_url": ""},
     "notify": {"telegram_token": "", "telegram_chat": "", "discord_url": "",
                "on_new_ev": True},
@@ -57,7 +66,9 @@ class Autopilot(object):
         self.ctx = ctx
         self.cfg_path = os.path.join(ctx["cache_dir"], "autopilot_cfg.json")
         self.state_path = os.path.join(ctx["cache_dir"], "autopilot_state.json")
-        self.store = OD.OddsStore(os.path.join(ctx["cache_dir"], "odds_store.json"))
+        # shared with the interactive match view when the server passes one in
+        self.store = ctx.get("odds_store") or OD.OddsStore(
+            os.path.join(ctx["cache_dir"], "odds_store.json"))
         self.lock = threading.Lock()
         self.busy = False
         self.last_error = None
@@ -177,10 +188,24 @@ class Autopilot(object):
         targets = targets[: max(1, int(cfg["max_matches_per_scan"]))]
         log.append("scan: %d target match(es) in window" % len(targets))
 
+        # ONE Pinnacle board pull covers every match this scan (public guest API)
+        board, prov_status = None, {}
+        if cfg.get("use_pinnacle"):
+            board = (ctx["pinnacle_board"]() if ctx.get("pinnacle_board")
+                     else PV.fetch_pinnacle_board(ctx["http_get"]))
+            if board.get("error"):
+                prov_status["pinnacle"] = {"ok": False, "detail": board["error"]}
+                log.append("pinnacle: " + board["error"])
+            else:
+                prov_status["pinnacle"] = {"ok": True,
+                                           "matchups": len(board.get("matchups") or [])}
+                log.append("pinnacle: %d valorant matchup(s) live" % len(board.get("matchups") or []))
+        self._pin_board = board
+
         matches_out, queue = [], []
         for m in targets:
             try:
-                entry = self._price_one(m, log)
+                entry = self._price_one(m, log, board=board)
                 if entry:
                     matches_out.append(entry)
                     queue.extend(entry.get("ev_rows") or [])
@@ -192,13 +217,14 @@ class Autopilot(object):
             "scanned_at": int(now_ms),
             "matches": matches_out,
             "queue": queue,
+            "provider_status": prov_status,
             "scans": (self.state.get("scans") or 0) + 1,
         })
         self._alert_new(queue)
         log.append("scan done: %d priced, %d EV+ row(s)" % (len(matches_out), len(queue)))
         return {"ok": True, "priced": len(matches_out), "queue": len(queue)}
 
-    def _price_one(self, sched_row, log):
+    def _price_one(self, sched_row, log, board=None):
         ctx, cfg = self.ctx, self.cfg
         mid = str(sched_row["id"])
         md = ctx["get_match"](mid)
@@ -216,47 +242,82 @@ class Autopilot(object):
         model = MK.price_match(profA, profB, best_of=bo,
                                veto_steps=md.get("veto"), seed=int(mid) if mid.isdigit() else 1)
 
-        # odds: provider fetch (if configured) merges into the store, then join
+        # ── odds ingestion (auto sources first, then your custom URL) ─────────
+        # 1. Pinnacle: find this match in the board pulled once for the scan
+        if cfg.get("use_pinnacle") and board and not board.get("error"):
+            mu, ori = PV.pinnacle_find(board, teams[0]["name"], teams[1]["name"],
+                                       md.get("ts"))
+            if mu:
+                rows = PV.pinnacle_rows_for(mu, ori)
+                if rows:
+                    self.store.put(mid, rows, "pinnacle")
+                    log.append("match %s: pinnacle %d market(s)" % (mid, len(rows)))
+        # 2. vlr's embedded sponsor moneylines (free — came with the match page)
+        if cfg.get("use_vlr_odds") and md.get("book_odds"):
+            self.store.put(mid, md["book_odds"], "vlr-embed")
+        # 3. your own odds URL, if set
         prov = OD.fetch_provider(cfg.get("providers"), {
             "id": mid, "team1": teams[0]["name"], "team2": teams[1]["name"],
             "ts": md.get("ts")}, ctx["http_get"])
         if prov["rows"]:
             self.store.put(mid, prov["rows"], "provider")
-            log.append("match %s: provider gave %d odds rows" % (mid, len(prov["rows"])))
+            log.append("match %s: custom provider gave %d odds rows" % (mid, len(prov["rows"])))
         for e in prov["errors"]:
             log.append("match %s provider: %s" % (mid, e))
         stored = self.store.get(mid)
 
         ev_rows = []
         min_rank = _CONF_RANK.get(cfg.get("min_conf") or "MEDIUM", 2)
+        max_odds = float(cfg.get("max_odds") or 4.5)
+        sharp_pp = float(cfg.get("sharp_flag_pp") or 8) / 100.0
+        market_trust = float(cfg.get("market_trust", 0.5))
+        fair = OD.fair_prob_map(stored.get("rows", []))
+        # dedupe: one signal per (market,scope,sel,line) — keep the best price
+        seen_best = {}
         for r in stored.get("rows", []):
             got = OD.market_model_p(model, r)
             if not got:
                 continue
-            p, conf, note = got
-            ev = MK.calc_ev(p, r.get("odds"))
+            p_model, conf, note = got
+            odds = r.get("odds")
+            if not odds or odds > max_odds:
+                continue                       # longshot tail: model noisy, book sharp
+            # regress the model toward the sharp no-vig fair price before pricing:
+            # a big disagreement with a sharp book is usually a wrong input, not value
+            fp = OD.fair_lookup(fair, r)
+            p = OD.temper_toward_market(p_model, fp, market_trust)
+            ev = MK.calc_ev(p, odds)
             if ev is None or ev < cfg["min_ev"]:
                 continue
             if _CONF_RANK.get(conf or "LOW", 1) < min_rank:
                 continue
+            if fp is not None and abs(p_model - fp) > sharp_pp:
+                note = ((note + " · ") if note else "") + \
+                       "model %+.0fpp vs sharp — tempered to %.0f%%" % ((p_model - fp) * 100, p * 100)
             sel_label = r.get("sel_name") or r.get("sel")
             if r["sel"] == "A":
                 sel_label = teams[0]["name"]
             elif r["sel"] == "B":
                 sel_label = teams[1]["name"]
-            ev_rows.append({
+            key = (r["market"], r.get("scope") or "match", r["sel"], r.get("line"))
+            row = {
                 "match_id": mid,
                 "match": "%s vs %s" % (teams[0]["name"], teams[1]["name"]),
                 "event": md.get("event") or "",
                 "ts": md.get("ts"),
                 "market": r["market"], "scope": r["scope"], "sel": r["sel"],
                 "sel_label": sel_label, "line": r.get("line"),
-                "odds": r["odds"], "book": r.get("book"),
-                "model_p": round(p, 4), "fair": round(1.0 / p, 3) if p > 0 else None,
+                "odds": odds, "book": r.get("book"),
+                "model_p": round(p_model, 4), "used_p": round(p, 4),
+                "fair": round(1.0 / p, 3) if p > 0 else None,
+                "book_fair": round(fp, 4) if fp is not None else None,
                 "ev": round(ev, 4), "conf": conf, "note": note,
-                "kelly": round(max(0.0, (p * r["odds"] - 1) / (r["odds"] - 1))
-                               * cfg.get("kelly_frac", 0.25), 4) if r["odds"] > 1 else 0,
-            })
+                "kelly": round(max(0.0, (p * odds - 1) / (odds - 1))
+                               * cfg.get("kelly_frac", 0.25), 4) if odds > 1 else 0,
+            }
+            if key not in seen_best or row["ev"] > seen_best[key]["ev"]:
+                seen_best[key] = row
+        ev_rows = list(seen_best.values())
 
         # warm player logs so the kill-prop board is instant when you open the match
         prefetched = 0

@@ -73,6 +73,10 @@ def build_profile(team_rounds, now_ms=None):
                 "pis_w": 0.0, "pis_n": 0.0, "ot": 0.0, "close": 0.0, "mw": 0.0, "mn": 0.0}
     agg = _zero()
     per_map, opps = {}, {}
+    # empirical (value, weight) samples — used to calibrate the round-count
+    # markets, where the independent-round DP under-models economic blowouts
+    emp = {"total": [], "own": [], "opp": [], "ot": 0.0, "ot_n": 0.0}
+    per_map_emp = {}
     for m in maps:
         age_d = max(0.0, (now_ms - (m.get("ts") or now_ms)) / 86400e3)
         w = (0.5 ** (age_d / HALF_LIFE_DAYS)) * TIER_W.get(classify_tier(m.get("event")), 0.6)
@@ -84,6 +88,12 @@ def build_profile(team_rounds, now_ms=None):
             tgt["ot"] += w * (1 if (m.get("ot_rounds") or 0) > 0 else 0)
             tgt["close"] += w * (1 if abs((m.get("score_for") or 0) - (m.get("score_against") or 0)) <= 3 else 0)
             tgt["mw"] += w * (1 if m.get("won") else 0); tgt["mn"] += w
+        sf, sa = m.get("score_for"), m.get("score_against")
+        if sf is not None and sa is not None:
+            emp["total"].append((sf + sa, w)); emp["own"].append((sf, w)); emp["opp"].append((sa, w))
+            emp["ot"] += w * (1 if (m.get("ot_rounds") or 0) > 0 else 0); emp["ot_n"] += w
+            pme = per_map_emp.setdefault(m.get("map") or "?", {"total": [], "own": [], "opp": []})
+            pme["total"].append((sf + sa, w)); pme["own"].append((sf, w)); pme["opp"].append((sa, w))
         o = _nrm(m.get("opponent"))
         if o:
             e = opps.setdefault(o, {"name": m.get("opponent"), "rw": 0.0, "rn": 0.0, "maps": 0})
@@ -94,6 +104,7 @@ def build_profile(team_rounds, now_ms=None):
     newest = max((m.get("ts") or 0) for m in maps) if maps else None
     return {"name": team_rounds.get("name"), "team_id": team_rounds.get("team_id"),
             "agg": agg, "per_map": per_map, "opps": opps, "veto": team_rounds.get("veto") or {},
+            "emp": emp, "per_map_emp": per_map_emp,
             "maps_n": raw_n, "eff_n": agg["mn"], "newest_ts": newest,
             "wr": (agg["mw"] / agg["mn"]) if agg["mn"] else None,
             "round_share": ((agg["atk_w"] + agg["def_w"]) / (agg["atk_n"] + agg["def_n"]))
@@ -173,11 +184,12 @@ def _map_dp_one(p_att, p_def, a_starts_attack):
     p_ot = states.get((12, 12), 0.0)
 
     p_win = sum(pr for pr, a, b in absorbed if a == 13)
-    rounds_pmf, margin_pmf, a_rounds_pmf = {}, {}, {}
+    rounds_pmf, margin_pmf, a_rounds_pmf, b_rounds_pmf = {}, {}, {}, {}
     for pr, a, b in absorbed:
         rounds_pmf[a + b] = rounds_pmf.get(a + b, 0.0) + pr
         margin_pmf[a - b] = margin_pmf.get(a - b, 0.0) + pr
         a_rounds_pmf[a] = a_rounds_pmf.get(a, 0.0) + pr
+        b_rounds_pmf[b] = b_rounds_pmf.get(b, 0.0) + pr
 
     if p_ot > 0:
         # each OT pair: A plays one attack + one defense round
@@ -199,12 +211,15 @@ def _map_dp_one(p_att, p_def, a_starts_attack):
             al = 12 + (k - 1)
             a_rounds_pmf[aw] = a_rounds_pmf.get(aw, 0.0) + share * pa_ot
             a_rounds_pmf[al] = a_rounds_pmf.get(al, 0.0) + share * (1 - pa_ot)
+            # symmetric for B: when A wins the pair B is the loser (al) and vice versa
+            b_rounds_pmf[al] = b_rounds_pmf.get(al, 0.0) + share * pa_ot
+            b_rounds_pmf[aw] = b_rounds_pmf.get(aw, 0.0) + share * (1 - pa_ot)
         p_win += p_ot * pa_ot
 
     exp_rounds = sum(t * p for t, p in rounds_pmf.items())
     return {"p_win": p_win, "p_ot": p_ot, "rounds_pmf": rounds_pmf,
             "margin_pmf": margin_pmf, "a_rounds_pmf": a_rounds_pmf,
-            "exp_rounds": exp_rounds}
+            "b_rounds_pmf": b_rounds_pmf, "exp_rounds": exp_rounds}
 
 
 def map_dp(p_att, p_def, p_a_starts_attack=0.5):
@@ -220,7 +235,7 @@ def map_dp(p_att, p_def, p_a_starts_attack=0.5):
     out = {"p_win": w * r1["p_win"] + (1 - w) * r2["p_win"],
            "p_ot": w * r1["p_ot"] + (1 - w) * r2["p_ot"],
            "exp_rounds": w * r1["exp_rounds"] + (1 - w) * r2["exp_rounds"]}
-    for key in ("rounds_pmf", "margin_pmf", "a_rounds_pmf"):
+    for key in ("rounds_pmf", "margin_pmf", "a_rounds_pmf", "b_rounds_pmf"):
         d = {}
         for src, ww in ((r1, w), (r2, 1 - w)):
             for k, v in src[key].items():
@@ -231,6 +246,52 @@ def map_dp(p_att, p_def, p_a_starts_attack=0.5):
 
 def pmf_over(pmf, line):
     return sum(p for k, p in pmf.items() if k > line)
+
+
+def _emp_pmf(samples, lo, hi):
+    """Weighted samples [(value, weight)] -> smoothed pmf over integers lo..hi.
+    Triangular kernel (±1) so a single 20-round game also supports 19 and 21;
+    real round counts are noisy, this stops empirical spikes/holes."""
+    if not samples:
+        return None, 0.0
+    pmf, tot = {}, 0.0
+    for v, w in samples:
+        v = int(round(v))
+        for dv, kw in ((-1, 0.25), (0, 0.5), (1, 0.25)):
+            k = min(hi, max(lo, v + dv))
+            pmf[k] = pmf.get(k, 0.0) + w * kw
+        tot += w
+    z = sum(pmf.values()) or 1.0
+    return {k: v / z for k, v in pmf.items()}, tot
+
+
+def _blend_pmf(dp_pmf, samples, k_shrink=18.0):
+    """Blend the DP round pmf with the empirical one, weighted by effective
+    sample size: w_emp = n/(n+k). The DP gives the matchup-specific shape; the
+    empirical correction pulls in the economic blowouts an independent-round
+    model misses. Returns (blended_pmf, w_emp)."""
+    if not dp_pmf:
+        return dp_pmf, 0.0
+    dp = {int(float(k)): v for k, v in dp_pmf.items()}
+    if not samples:
+        return dp, 0.0
+    # union support so empirical values outside the DP's range aren't clamped away
+    sv = [int(round(v)) for v, _ in samples]
+    lo, hi = min(min(dp), min(sv)), max(max(dp), max(sv))
+    emp, n = _emp_pmf(samples, lo, hi)
+    if not emp or n <= 0:
+        return dp, 0.0
+    w = n / (n + k_shrink)
+    out = {}
+    for k in set(list(dp.keys()) + list(emp.keys())):
+        out[k] = (1 - w) * dp.get(k, 0.0) + w * emp.get(k, 0.0)
+    s = sum(out.values()) or 1.0
+    return {k: v / s for k, v in out.items()}, w
+
+
+def _combined_samples(a, b):
+    """Merge two (value, weight) sample lists."""
+    return list(a or []) + list(b or [])
 
 
 # ── series DP ───────────────────────────────────────────────────────────────
@@ -376,20 +437,49 @@ def price_match(profA, profB, best_of=3, pool=None, locked_maps=None,
     # per-map round model + DP for every candidate map
     per_map, p_a_by_map = {}, {}
     cand = list(dict.fromkeys((locked_maps or []) + pool))
+    empA, empB = profA.get("emp") or {}, profB.get("emp") or {}
+    pmeA, pmeB = profA.get("per_map_emp") or {}, profB.get("per_map_emp") or {}
     for m in cand:
         rp = map_round_probs(profA, profB, m)
         dp = map_dp(rp["p_att"], rp["p_def"])
         conf, why = grade_conf(profA, profB, m, now_ms)
+
+        # calibrate round counts against real data (independent-round DP alone
+        # under-models economic blowouts, biasing totals high). Prefer this
+        # map's samples both teams; fall back to their overall pace.
+        mapA, mapB = pmeA.get(m) or {}, pmeB.get(m) or {}
+        tot_s = _combined_samples(mapA.get("total"), mapB.get("total"))
+        if sum(w for _, w in tot_s) < 4:
+            tot_s = _combined_samples(empA.get("total"), empB.get("total"))
+        aown_s = mapA.get("own") if sum(w for _, w in (mapA.get("own") or [])) >= 4 else empA.get("own")
+        bown_s = mapB.get("own") if sum(w for _, w in (mapB.get("own") or [])) >= 4 else empB.get("own")
+        rounds_b, w_tot = _blend_pmf(dp["rounds_pmf"], tot_s)
+        a_b, _ = _blend_pmf(dp["a_rounds_pmf"], aown_s)
+        b_b, _ = _blend_pmf(dp["b_rounds_pmf"], bown_s)
+        exp_rounds = sum(k * v for k, v in rounds_b.items())
+        # OT probability: blend the DP's with the empirical OT rate of both teams
+        ot_emp, ot_n = 0.0, 0.0
+        for e in (empA, empB):
+            ot_emp += e.get("ot", 0.0); ot_n += e.get("ot_n", 0.0)
+        if ot_n > 0:
+            we = ot_n / (ot_n + 18.0)
+            p_ot = (1 - we) * dp["p_ot"] + we * (ot_emp / ot_n)
+        else:
+            p_ot = dp["p_ot"]
+
         per_map[m] = {
-            "p_win": dp["p_win"], "p_ot": dp["p_ot"], "exp_rounds": dp["exp_rounds"],
+            "p_win": dp["p_win"], "p_ot": p_ot, "exp_rounds": exp_rounds,
             "p_att": rp["p_att"], "p_def": rp["p_def"], "p_pistol": rp["p_pistol"],
-            "rounds_pmf": {str(k): round(v, 6) for k, v in sorted(dp["rounds_pmf"].items())},
+            "cal_w": round(w_tot, 3),   # how much the round lines lean on real data
+            "rounds_pmf": {str(k): round(v, 6) for k, v in sorted(rounds_b.items())},
             "margin_pmf": {str(k): round(v, 6) for k, v in sorted(dp["margin_pmf"].items())},
-            "a_rounds_pmf": {str(k): round(v, 6) for k, v in sorted(dp["a_rounds_pmf"].items())},
-            "round_totals": {str(l): round(pmf_over(dp["rounds_pmf"], l), 4) for l in ROUND_TOTAL_LINES},
+            "a_rounds_pmf": {str(k): round(v, 6) for k, v in sorted(a_b.items())},
+            "b_rounds_pmf": {str(k): round(v, 6) for k, v in sorted(b_b.items())},
+            "round_totals": {str(l): round(pmf_over(rounds_b, l), 4) for l in ROUND_TOTAL_LINES},
             # "A l" covers iff A's margin + l > 0, i.e. margin > -l (works for ±)
             "round_hcap": {str(l): round(pmf_over(dp["margin_pmf"], -l), 4) for l in ROUND_HCAP_LINES},
-            "team_rounds": {str(l): round(pmf_over(dp["a_rounds_pmf"], l), 4) for l in TEAM_ROUNDS_LINES},
+            "team_rounds": {str(l): round(pmf_over(a_b, l), 4) for l in TEAM_ROUNDS_LINES},
+            "team_rounds_b": {str(l): round(pmf_over(b_b, l), 4) for l in TEAM_ROUNDS_LINES},
             "conf": conf, "conf_why": why, "receipt": rp["receipt"],
         }
         p_a_by_map[m] = dp["p_win"]
@@ -404,6 +494,7 @@ def price_match(profA, profB, best_of=3, pool=None, locked_maps=None,
         p_maps = [p_a_by_map.get(m, 0.5) for m in maps_order]
         series = series_probs(p_maps, best_of)
         played_w = {m: 1.0 for m in maps_order}
+        slot_maps = [{m: 1.0} for m in maps_order]   # each slot certain post-veto
     else:
         veto_pred = simulate_veto(profA, profB, pool, {m: p_a_by_map.get(m, 0.5) for m in pool},
                                   best_of, seed=seed)
@@ -418,6 +509,7 @@ def price_match(profA, profB, best_of=3, pool=None, locked_maps=None,
             p_maps.append(sum(p_a_by_map.get(m, 0.5) * w for m, w in s.items()) / tot)
         series = series_probs(p_maps, best_of)
         played_w = veto_pred["played"]
+        slot_maps = [dict(s) for s in slots[:best_of]]   # full per-slot map distribution
         # display order: most likely map per slot, greedy without replacement
         maps_order = list(locked)
         for s in slots[len(locked):best_of]:
@@ -456,6 +548,7 @@ def price_match(profA, profB, best_of=3, pool=None, locked_maps=None,
         "profiles": [profile_summary(profA), profile_summary(profB)],
         "per_map": per_map,
         "maps_order": maps_order,
+        "slot_maps": [{m: round(w, 4) for m, w in s.items()} for s in slot_maps],
         "locked_maps": locked or None,
         "veto_pred": veto_pred,
         "played_weight": played_w,

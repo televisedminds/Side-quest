@@ -5,6 +5,7 @@ market models (DP invariants), odds paste parser, EV join, prop port."""
 import server as S
 import engine_markets as MK
 import engine_odds as OD
+import engine_providers as PV
 
 def check(name, cond, detail=""):
     print(("  PASS  " if cond else "  FAIL  ") + name + ("" if cond else "  -> " + str(detail)))
@@ -249,6 +250,177 @@ ok &= check("prop: sane p and conf", pp and 0 < pp["p"] < 1 and pp["conf"] in
 lo = MK.wilson_lo(0.7, 10)
 ok &= check("prop: wilson lower bound < point estimate", lo is not None and lo < 0.7, lo)
 ok &= check("prop: EV math", abs(MK.calc_ev(0.6, 2.0) - 0.2) < 1e-9)
+
+# ── 10. providers: team matching, Pinnacle normalization, embedded odds ─────
+ok &= check("prov: team_match fuzzy", PV.team_match("BBL", "BBL Esports")
+            and PV.team_match("100T", "100 Thieves")
+            and PV.team_match("NRG", "NRG Esports")
+            and not PV.team_match("NRG", "BBL Esports"), "")
+ok &= check("prov: orientation straight/flipped",
+            PV.match_teams_to_vlr("BBL", "NRG", "BBL Esports", "NRG") == "straight"
+            and PV.match_teams_to_vlr("NRG", "BBL", "BBL Esports", "NRG") == "flipped"
+            and PV.match_teams_to_vlr("X", "Y", "BBL", "NRG") is None, "")
+ok &= check("prov: american->decimal", PV.american_to_decimal(-150) == 1.667
+            and PV.american_to_decimal(124) == 2.24
+            and PV.american_to_decimal(100) == 2.0, PV.american_to_decimal(-150))
+
+# a synthetic Pinnacle matchup (home = BBL) -> normalized rows
+mu = {"id": 1, "home": "BBL", "away": "NRG", "start_ms": 1783800000000, "bo": 3,
+      "markets": [
+        {"type": "moneyline", "period": 0, "prices": [
+            {"designation": "home", "price": 124}, {"designation": "away", "price": -150}]},
+        {"type": "spread", "period": 0, "prices": [
+            {"designation": "home", "points": 1.5, "price": -241},
+            {"designation": "away", "points": -1.5, "price": 193}]},
+        {"type": "total", "period": 0, "prices": [
+            {"designation": "over", "points": 2.5, "price": -101},
+            {"designation": "under", "points": 2.5, "price": -120}]},
+        {"type": "moneyline", "period": 1, "prices": [
+            {"designation": "home", "price": 111}, {"designation": "away", "price": -148}]},
+        {"type": "team_total", "period": 1, "side": "home", "prices": [
+            {"designation": "over", "points": 11.5, "price": -120},
+            {"designation": "under", "points": 11.5, "price": -110}]},
+        {"type": "spread", "period": 1, "prices": [
+            {"designation": "home", "points": 2.5, "price": -158},
+            {"designation": "away", "points": -2.5, "price": 123}]},
+      ]}
+# vlr page order: team A = BBL, team B = NRG -> straight
+rows_pin = PV.pinnacle_rows_for(mu, "straight")
+def findp(mkt, sel, scope="match", line=None, team=None):
+    return next((r for r in rows_pin if r["market"] == mkt and r["sel"] == sel
+                 and r["scope"] == scope and (line is None or r["line"] == line)
+                 and (team is None or r.get("team") == team)), None)
+ok &= check("prov: pinnacle moneyline -> A/B decimals",
+            findp("moneyline", "A") and findp("moneyline", "A")["odds"] == 2.24
+            and findp("moneyline", "B")["odds"] == 1.667, rows_pin)
+ok &= check("prov: pinnacle map handicap -> match maps",
+            findp("map_handicap", "A", "match", 1.5), rows_pin)
+ok &= check("prov: pinnacle total maps", findp("total_maps", "over", "match", 2.5), rows_pin)
+ok &= check("prov: pinnacle map1 winner -> map_winner scope map1",
+            findp("map_winner", "A", "map1"), rows_pin)
+ok &= check("prov: pinnacle period1 spread -> round_handicap map1",
+            findp("round_handicap", "A", "map1", 2.5), rows_pin)
+ok &= check("prov: pinnacle team_total -> team_rounds with team tag",
+            findp("team_rounds", "over", "map1", 11.5, team="A"), rows_pin)
+
+# flipped orientation swaps A/B
+rows_flip = PV.pinnacle_rows_for(mu, "flipped")
+ok &= check("prov: flipped swaps sides",
+            next(r for r in rows_flip if r["market"] == "moneyline" and r["sel"] == "A")["odds"] == 1.667, rows_flip)
+
+# team_rounds EV join uses team B's pmf for a B-team total
+model_tr = MK.price_match(profG, profB, best_of=3, locked_maps=["Haven", "Ascent", "Split"],
+                          now_ms=1783800000000)
+pmH = model_tr["per_map"]["Haven"]
+gjB = OD.market_model_p(model_tr, {"market": "team_rounds", "scope": "map1", "sel": "over",
+                                   "line": 9.5, "team": "B"})
+ok &= check("join: team_rounds team B uses b pmf",
+            gjB and abs(gjB[0] - float(pmH["team_rounds_b"]["9.5"])) < 1e-6, gjB)
+
+# embedded vlr sponsor odds
+EMB = '''
+<a class="wf-card match-bet-item mod-post-odds" href="/rr/bet/1">
+  <img src="/img/pd/thunderpick.png"> Nongshim RedForce NS 1.69 vs 2.09 BBL Esports BBL Pre-match </a>
+<a class="wf-card match-bet-item mod-post-odds" href="/rr/bet/2">
+  <img src="/img/pd/rainbet.png"> Nongshim RedForce NS 1.73 vs 2.02 BBL Esports BBL Pre-match </a>
+'''
+emb = PV.parse_embedded_odds(EMB, ["Nongshim RedForce", "BBL Esports"])
+ok &= check("prov: embedded odds -> 2 books x 2 sides",
+            len(emb) == 4 and any(r["book"] == "thunderpick" for r in emb)
+            and any(r["book"] == "rainbet" for r in emb), emb)
+ok &= check("prov: embedded first price -> team A (page order)",
+            [r for r in emb if r["book"] == "thunderpick" and r["sel"] == "A"][0]["odds"] == 1.69, emb)
+ok &= check("prov: embedded skips 'returned' recap rows",
+            PV.parse_embedded_odds('<a class="match-bet-item">$100 on NRG returned $156 at 1.56</a>', ["NRG", "BBL"]) == [], "")
+
+# ── 11. pre-veto map markets priced as veto-weighted MIXTURE, not one guess ──
+pre = MK.price_match(profG, profB, best_of=3, now_ms=1783800000000)  # no locked maps
+ok &= check("mix: slot_maps exposed with a distribution",
+            pre.get("slot_maps") and len(pre["slot_maps"]) == 3
+            and sum(pre["slot_maps"][0].values()) > 0.99, pre.get("slot_maps"))
+# map1 winner pre-veto = sum over candidate maps of P(map in slot1) * P(win that map)
+exp_mix = 0.0
+for mp, w in pre["slot_maps"][0].items():
+    exp_mix += w * pre["per_map"][mp]["p_win"]
+got_mix = OD.market_model_p(pre, {"market": "map_winner", "scope": "map1", "sel": "A", "line": None})
+ok &= check("mix: map1 winner is the veto-weighted average",
+            got_mix and abs(got_mix[0] - exp_mix) < 1e-6, (got_mix, exp_mix))
+ok &= check("mix: note says veto-weighted, not a single guess",
+            got_mix and "veto-weighted" in (got_mix[2] or ""), got_mix)
+# locked path stays exact single-map
+lok = MK.price_match(profG, profB, best_of=3, locked_maps=["Haven", "Ascent", "Split"],
+                     now_ms=1783800000000)
+got_lok = OD.market_model_p(lok, {"market": "map_winner", "scope": "map1", "sel": "A", "line": None})
+ok &= check("mix: locked map1 = exact single-map p_win (no note)",
+            got_lok and abs(got_lok[0] - lok["per_map"]["Haven"]["p_win"]) < 1e-9
+            and got_lok[2] is None, got_lok)
+
+# ── 12. round-count calibration against empirical data ─────────────────────
+# team that plays SHORT maps (lots of blowouts) should pull totals DOWN
+def mk_fast(n=16):
+    rows = []
+    for i in range(n):
+        # alternating 13-4 and 13-6 blowouts -> ~18 total rounds, far below DP's ~22
+        sf, sa = (13, 4) if i % 2 else (13, 6)
+        won = True
+        rows.append({"ts": 1783800000000 - i * 86400e3, "event": "VCT 2026",
+                     "map": "Ascent", "opponent": "opp%d" % i, "won": won,
+                     "score_for": sf, "score_against": sa, "ot_rounds": 0,
+                     "atk_w": 7, "atk_n": 10, "def_w": 6, "def_n": 10,
+                     "pistols_won": 1, "pistols_n": 2})
+    return {"team_id": "9", "name": "Fast", "maps": rows, "veto": {}}
+pf = MK.build_profile(mk_fast(), now_ms=1783800000000)
+ok &= check("cal: empirical samples collected", pf.get("emp") and len(pf["emp"]["total"]) == 16, "")
+board_fast = MK.price_match(pf, pf, best_of=3, now_ms=1783800000000)
+asc = board_fast["per_map"]["Ascent"]
+ok &= check("cal: blend weight > 0 with real data", asc.get("cal_w", 0) > 0.3, asc.get("cal_w"))
+ok &= check("cal: fast team pulls exp rounds below pure-DP 22.4",
+            asc["exp_rounds"] < 21.0, asc["exp_rounds"])
+# blend helper: pure empirical at huge n, pure DP at n=0
+bl, w = MK._blend_pmf({20: 0.5, 24: 0.5}, [(18, 100.0)], k_shrink=18.0)
+ok &= check("cal: heavy empirical dominates", w > 0.8 and bl.get(18, 0) > bl.get(24, 0), (w, bl))
+bl0, w0 = MK._blend_pmf({20: 1.0}, [], k_shrink=18.0)
+ok &= check("cal: no empirical -> pure DP (w=0)", w0 == 0.0 and bl0 == {20: 1.0}, (w0, bl0))
+
+# ── 13. sharp-book de-vig fair probabilities ────────────────────────────────
+rows_fair = [
+    {"market": "moneyline", "scope": "match", "sel": "A", "line": None, "odds": 2.10},
+    {"market": "moneyline", "scope": "match", "sel": "B", "line": None, "odds": 1.80},
+    # A -1.5 pairs with B +1.5 (the mirror line), NOT with A +1.5
+    {"market": "round_handicap", "scope": "map1", "sel": "A", "line": -1.5, "odds": 1.95},
+    {"market": "round_handicap", "scope": "map1", "sel": "B", "line": 1.5, "odds": 1.87},
+    {"market": "round_handicap", "scope": "map1", "sel": "A", "line": 1.5, "odds": 1.30},
+    {"market": "round_handicap", "scope": "map1", "sel": "B", "line": -1.5, "odds": 3.40},
+]
+fair = OD.fair_prob_map(rows_fair)
+pa = fair.get(("moneyline", "match", "A", None))
+ok &= check("fair: moneyline de-vig sums to 1",
+            pa is not None and abs(pa + fair[("moneyline", "match", "B", None)] - 1) < 1e-9, fair)
+ok &= check("fair: de-vig removes margin (A ~0.4657)",
+            pa is not None and 0.45 < pa < 0.48, pa)
+# A -1.5 (underdog-ish, high odds) should devig LOW; A +1.5 (favorite) HIGH — the
+# abs(line) bug used to conflate these two into one nonsense number
+fa_minus = OD.fair_lookup(fair, {"market": "round_handicap", "scope": "map1", "sel": "A", "line": -1.5})
+fa_plus = OD.fair_lookup(fair, {"market": "round_handicap", "scope": "map1", "sel": "A", "line": 1.5})
+ok &= check("fair: signed handicap lines kept distinct",
+            fa_minus is not None and fa_plus is not None and fa_plus > fa_minus + 0.2
+            and 0.45 < fa_minus < 0.55 and fa_plus > 0.7, (fa_minus, fa_plus))
+ok &= check("fair: handicap A@-1.5 mirrors B@+1.5",
+            abs(fa_minus + OD.fair_lookup(fair, {"market": "round_handicap", "scope": "map1",
+                                                 "sel": "B", "line": 1.5}) - 1) < 1e-9, fair)
+
+# ── 14. market tempering: regress model toward sharp fair ───────────────────
+ok &= check("temper: no sharp price -> model unchanged",
+            OD.temper_toward_market(0.62, None, 0.5) == 0.62, "")
+ok &= check("temper: trust 0 -> pure model",
+            abs(OD.temper_toward_market(0.70, 0.41, 0.0) - 0.70) < 1e-9, "")
+ok &= check("temper: trust 1 -> sharp fair",
+            abs(OD.temper_toward_market(0.70, 0.41, 1.0) - 0.41) < 1e-6, "")
+tmid = OD.temper_toward_market(0.70, 0.41, 0.5)
+ok &= check("temper: trust 0.5 lands between model and sharp",
+            0.41 < tmid < 0.70 and 0.50 < tmid < 0.62, tmid)
+ok &= check("temper: big disagreement shrinks a lot (25pp -> <15pp)",
+            abs(OD.temper_toward_market(0.75, 0.50, 0.5) - 0.50) < 0.15, "")
 
 print("\n" + ("ALL ENGINE TESTS PASSED" if ok else "SOME TESTS FAILED"))
 import sys

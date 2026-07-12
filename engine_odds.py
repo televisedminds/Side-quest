@@ -279,6 +279,94 @@ def devig_two_way(odds_a, odds_b):
     return ia / (ia + ib)
 
 
+def temper_toward_market(p_model, p_sharp, market_trust=0.5):
+    """Regress the model's probability toward the sharp book's no-vig fair
+    probability. Beating a sharp book by a lot is almost always model error, so
+    we only keep a fraction (1 - market_trust) of the disagreement.
+
+    market_trust = 0   -> trust the model fully (ignore the market)
+    market_trust = 0.5 -> split the difference (default; the market is real info)
+    market_trust = 1   -> never disagree with the sharp book (no bets vs it)
+
+    On the logit scale so it behaves near 0 and 1. Returns p_model unchanged
+    when there's no sharp price to anchor to."""
+    if p_sharp is None:
+        return p_model
+    mt = min(1.0, max(0.0, market_trust))
+    if mt <= 0:
+        return p_model
+    lm, ls = _logit(p_model), _logit(p_sharp)
+    return _sigmoid(lm + mt * (ls - lm))
+
+
+def _logit(p):
+    import math
+    p = min(1 - 1e-6, max(1e-6, p))
+    return math.log(p / (1 - p))
+
+
+def _sigmoid(x):
+    import math
+    return 1.0 / (1.0 + math.exp(-x))
+
+
+def fair_prob_map(rows):
+    """From all stored odds rows, pair up each market's two opposite sides (best
+    price per side) and return {(market,scope,sel,line): devigged_fair_prob} — the
+    sharp book's own implied probability with its margin removed. A big
+    model-vs-fair gap usually means a wrong input, not free money.
+
+    Correct pairing is essential and side-specific:
+      moneyline / map_winner : (A, None) <-> (B, None)
+      total_maps / round_total: (over, L) <-> (under, L)
+      team_rounds            : (over, L, team) <-> (under, L, team)
+      map/round handicap     : (A, L) <-> (B, -L)   (opposite bet is the mirror line)
+    """
+    # index best odds by an exact, side-preserving key
+    best = {}
+    def put(k, odds):
+        if odds and (k not in best or odds > best[k]):
+            best[k] = odds
+    for r in rows:
+        mkt, scope = r.get("market"), r.get("scope") or "match"
+        sel, line = r.get("sel"), r.get("line")
+        team = r.get("team")
+        put((mkt, scope, sel, line, team), r.get("odds"))
+
+    fair = {}
+    def pair(mkt, scope, ka, kb, out_a, out_b):
+        oa, ob = best.get(ka), best.get(kb)
+        if oa and ob:
+            pa = devig_two_way(oa, ob)
+            if pa is not None:
+                fair[out_a] = pa
+                fair[out_b] = 1 - pa
+
+    for (mkt, scope, sel, line, team), _o in list(best.items()):
+        if mkt in ("moneyline", "map_winner") and sel == "A":
+            pair(mkt, scope, (mkt, scope, "A", None, None), (mkt, scope, "B", None, None),
+                 (mkt, scope, "A", None), (mkt, scope, "B", None))
+        elif mkt in ("total_maps", "round_total") and sel == "over":
+            pair(mkt, scope, (mkt, scope, "over", line, None), (mkt, scope, "under", line, None),
+                 (mkt, scope, "over", line), (mkt, scope, "under", line))
+        elif mkt == "team_rounds" and sel == "over":
+            pair(mkt, scope, (mkt, scope, "over", line, team), (mkt, scope, "under", line, team),
+                 (mkt, scope, "over", line, team), (mkt, scope, "under", line, team))
+        elif mkt in ("map_handicap", "round_handicap") and sel == "A" and line is not None:
+            pair(mkt, scope, (mkt, scope, "A", line, None), (mkt, scope, "B", -line, None),
+                 (mkt, scope, "A", line), (mkt, scope, "B", -line))
+    return fair
+
+
+def fair_lookup(fair, row):
+    """Fetch the de-vigged fair prob for one odds row from fair_prob_map output,
+    with the correct signed line and (for team totals) team key."""
+    mkt, scope, sel, line = row.get("market"), row.get("scope") or "match", row.get("sel"), row.get("line")
+    if mkt == "team_rounds":
+        return fair.get((mkt, scope, sel, line, row.get("team")))
+    return fair.get((mkt, scope, sel, line))
+
+
 # ── file-backed odds store ──────────────────────────────────────────────────
 class OddsStore(object):
     def __init__(self, path):
@@ -390,35 +478,75 @@ def market_model_p(model, row):
 
     mkt, sc, sel, line = row.get("market"), row.get("scope") or "match", row.get("sel"), row.get("line")
     locked = bool(model.get("locked_maps"))
+    slot_maps = model.get("slot_maps") or []
     note = None
     if sc != "match":
-        m = map_for_scope(sc)
-        if not m or m not in per_map:
+        def map_p(pm):
+            """Probability of this market on ONE specific map's pmfs, or None."""
+            if mkt in ("moneyline", "map_winner"):
+                return pm["p_win"] if sel == "A" else (1 - pm["p_win"]) if sel == "B" else None
+            if mkt == "round_total" and line is not None:
+                po = float(pm["round_totals"].get(str(line), _pmf_over_str(pm["rounds_pmf"], line)))
+                return po if sel == "over" else (1 - po) if sel == "under" else None
+            if mkt == "round_handicap" and line is not None:
+                # A@-l and B@+l are exact complements (no x.5 push)
+                if sel == "A":
+                    return _pmf_over_str(pm["margin_pmf"], -line)
+                if sel == "B":
+                    return 1.0 - _pmf_over_str(pm["margin_pmf"], line)
+                return None
+            if mkt == "team_rounds" and line is not None:
+                team = row.get("team")
+                if team not in ("A", "B"):
+                    return None
+                key = "team_rounds" if team == "A" else "team_rounds_b"
+                po = pm.get(key, {}).get(str(line))
+                if po is None:
+                    po = _pmf_over_str(pm["a_rounds_pmf" if team == "A" else "b_rounds_pmf"], line)
+                po = float(po)
+                return po if sel == "over" else (1 - po) if sel == "under" else None
+            if mkt == "pistol":
+                return pm["p_pistol"] if sel == "A" else (1 - pm["p_pistol"]) if sel == "B" else None
+            if mkt == "overtime":
+                return pm["p_ot"] if sel == "yes" else (1 - pm["p_ot"]) if sel == "no" else None
             return None
-        pm = per_map[m]
-        if not locked:
-            note = "map %s = predicted veto (%s)" % (sc[3:], m)
-        if mkt in ("moneyline", "map_winner"):
-            p = pm["p_win"] if sel == "A" else (1 - pm["p_win"]) if sel == "B" else None
-        elif mkt == "round_total" and line is not None:
-            po = float(pm["round_totals"].get(str(line), _pmf_over_str(pm["rounds_pmf"], line)))
-            p = po if sel == "over" else (1 - po) if sel == "under" else None
-        elif mkt == "round_handicap" and line is not None:
-            # both sides straight from the margin pmf, so A@-l and B@+l are exact
-            # complements (margins never land on x.5, so no push case)
-            if sel == "A":
-                p = _pmf_over_str(pm["margin_pmf"], -line)
-            elif sel == "B":
-                p = 1.0 - _pmf_over_str(pm["margin_pmf"], line)
-            else:
-                p = None
-        elif mkt == "pistol":
-            p = pm["p_pistol"] if sel == "A" else (1 - pm["p_pistol"]) if sel == "B" else None
-        elif mkt == "overtime":
-            p = pm["p_ot"] if sel == "yes" else (1 - pm["p_ot"]) if sel == "no" else None
+
+        idx = None
+        try:
+            idx = int(sc[3:]) - 1
+        except Exception:
+            idx = None
+        # POST-veto (locked) or a certain slot: exact single-map price.
+        # PRE-veto: the book's "Map N" is whatever lands in slot N, so we mix
+        # each candidate map's price by its probability of taking that slot —
+        # apples to apples with the book, no fake edge from guessing one map.
+        dist = slot_maps[idx] if (idx is not None and idx < len(slot_maps)) else None
+        if dist and (len(dist) > 1 or not locked):
+            num, den, contributed = 0.0, 0.0, []
+            for mp, w in dist.items():
+                pm = per_map.get(mp)
+                if not pm:
+                    continue
+                pv = map_p(pm)
+                if pv is None:
+                    return None
+                num += w * pv
+                den += w
+                contributed.append(mp)
+            if den <= 0:
+                return None
+            p = num / den
+            if not locked:
+                top = max(dist, key=dist.get)
+                note = "map %s = veto-weighted (%.0f%% %s)" % (sc[3:], dist[top] * 100, top)
         else:
-            return None
-        return None if p is None else (p, conf_for(sc), note)
+            m = map_for_scope(sc)
+            if not m or m not in per_map:
+                return None
+            p = map_p(per_map[m])
+            if p is None:
+                return None
+        return (p, conf_for(sc), note)
 
     if mkt == "moneyline":
         p = series.get("p_match") if sel == "A" else (1 - series.get("p_match", 0.5)) if sel == "B" else None

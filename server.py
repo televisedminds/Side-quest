@@ -58,6 +58,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import engine_markets as MK
 import engine_odds as OD
 import engine_notify as NT
+import engine_providers as PV
 import engine_autopilot as AP
 
 socket.setdefaulttimeout(20)  # belt-and-braces: no socket op may hang forever
@@ -111,6 +112,7 @@ TTL = {
     "history": 15 * 60,       # player match-history list (so new games show up)
     "search": 24 * 3600,
     "fallback": 120,
+    "pinnacle": 90,           # odds move; keep the board fresh but don't hammer
 }
 
 MAP_NAMES = ["Ascent", "Haven", "Split", "Breeze", "Corrode", "Summit", "Lotus", "Pearl",
@@ -118,6 +120,55 @@ MAP_NAMES = ["Ascent", "Haven", "Split", "Breeze", "Corrode", "Summit", "Lotus",
              "Drift", "Glitch", "Piazza"]
 
 os.makedirs(CACHE_DIR, exist_ok=True)
+
+# shared odds store — both the autopilot and the interactive match view read/write it
+ODDS_STORE = OD.OddsStore(os.path.join(CACHE_DIR, "odds_store.json"))
+_PIN_BOARD = {"at": 0, "data": None}
+_PIN_LOCK = threading.Lock()
+
+def pinnacle_board_cached():
+    """Pinnacle's public Valorant board, refreshed at most every TTL['pinnacle']
+    seconds. One board covers every live match, so this is cheap and shared."""
+    with _PIN_LOCK:
+        if _PIN_BOARD["data"] is not None and time.time() - _PIN_BOARD["at"] < TTL["pinnacle"]:
+            return _PIN_BOARD["data"]
+        board = PV.fetch_pinnacle_board(http_get)
+        _PIN_BOARD["data"] = board
+        _PIN_BOARD["at"] = time.time()
+        return board
+
+def ingest_auto_odds(match_id, md, use_pinnacle=True, use_vlr=True):
+    """Pull auto odds (Pinnacle board + vlr embedded moneylines) into the shared
+    store for one match. Returns a short status dict for the UI."""
+    teams = md.get("teams") or []
+    status = {"pinnacle": None, "vlr_embed": None}
+    if len(teams) < 2:
+        return status
+    if use_pinnacle:
+        try:
+            board = pinnacle_board_cached()
+            if board.get("error"):
+                status["pinnacle"] = "error: " + board["error"]
+            else:
+                mu, ori = PV.pinnacle_find(board, teams[0]["name"], teams[1]["name"], md.get("ts"))
+                if mu:
+                    rows = PV.pinnacle_rows_for(mu, ori)
+                    if rows:
+                        ODDS_STORE.put(match_id, rows, "pinnacle")
+                        status["pinnacle"] = "%d markets" % len(rows)
+                    else:
+                        status["pinnacle"] = "matched, no priced markets yet"
+                else:
+                    status["pinnacle"] = "no Pinnacle line for this match"
+        except Exception as e:
+            status["pinnacle"] = "error: %s" % e
+    if use_vlr and md.get("book_odds"):
+        try:
+            ODDS_STORE.put(match_id, md["book_odds"], "vlr-embed")
+            status["vlr_embed"] = "%d moneyline(s)" % len(md["book_odds"])
+        except Exception as e:
+            status["vlr_embed"] = "error: %s" % e
+    return status
 
 # Optional OCR (screenshot odds reading). Degrades gracefully if not installed.
 # Works with EITHER the pytesseract package OR just the tesseract binary on PATH
@@ -173,19 +224,23 @@ def _throttled_wait():
 
 _ssl_ctx = ssl.create_default_context()
 
-def http_get(url, timeout=15, retries=2):
-    """GET url, return decoded text. Raises RuntimeError with a human message."""
+def http_get(url, timeout=15, retries=2, headers=None):
+    """GET url, return decoded text. Raises RuntimeError with a human message.
+    `headers` merge over the defaults (odds providers need API-key headers)."""
     global _ssl_ctx
     last_err = None
     for attempt in range(retries + 1):
         _throttled_wait()
-        req = urllib.request.Request(url, headers={
+        hdrs = {
             "User-Agent": UA,
             "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
             "Accept-Encoding": "gzip, deflate",
             "Referer": BASE + "/",
-        })
+        }
+        if headers:
+            hdrs.update(headers)
+        req = urllib.request.Request(url, headers=hdrs)
         try:
             with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx) as resp:
                 raw = resp.read()
@@ -510,6 +565,9 @@ def parse_match_page(html, match_id):
         if note:
             d["veto_note"] = note
             d["veto"] = parse_veto_note(note, [t["name"] for t in d.get("teams") or []])
+
+    # live sponsor moneylines vlr prints on upcoming pages (Thunderpick, …)
+    d["book_odds"] = PV.parse_embedded_odds(html, [t["name"] for t in d.get("teams") or []])
 
     d["maps"] = _parse_games(html, d.get("teams") or [])
     d["completed"] = bool(d.get("score")) and any(g["players"] for g in d["maps"])
@@ -917,6 +975,12 @@ def get_match_model(match_id, locked_maps=None, want_matches=12):
          "misses": len(trA.get("misses") or [])},
         {"matches_scanned": trB.get("matches_scanned"), "maps": len(trB.get("maps") or []),
          "misses": len(trB.get("misses") or [])}]
+    # auto-pull odds so the board shows EV immediately, no paste required
+    apcfg = AUTOPILOT.cfg if "AUTOPILOT" in globals() else {}
+    model["odds_status"] = ingest_auto_odds(
+        str(match_id), md,
+        use_pinnacle=apcfg.get("use_pinnacle", True),
+        use_vlr=apcfg.get("use_vlr_odds", True))
     return model
 
 def get_player_log(player_id, slug="x", want_maps=24, max_matches=16, progress=None):
@@ -1810,6 +1874,8 @@ AUTOPILOT = AP.Autopilot({
     "get_player_log": lambda pid, slug, n, m: get_player_log(pid, slug, want_maps=n, max_matches=m),
     "http_get": http_get,
     "cache_dir": CACHE_DIR,
+    "odds_store": ODDS_STORE,
+    "pinnacle_board": pinnacle_board_cached,
 })
 
 def _lan_ip():
