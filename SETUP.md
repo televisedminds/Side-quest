@@ -56,13 +56,29 @@ You control how it behaves:
   disagree with Pinnacle (safer), lower it to trust your model more.
 - **max odds** — skip longshots (default 4.5).
 
-**Phone pings (optional):**
-- **Telegram:** message @BotFather in Telegram → `/newbot` → copy the token
-  into AUTO settings. Then message your new bot once, and get your chat id
-  by opening `https://api.telegram.org/bot<TOKEN>/getUpdates` — the number
-  in `"chat":{"id":…}`. Paste it in, save, press **test alerts**.
-- **Discord:** any server you own → channel settings → Integrations →
-  Webhooks → New Webhook → copy the URL into AUTO settings.
+**Phone pings — get signals sent to you (do this once):**
+
+This is what makes it hands-free: the engine texts you the bet, you place it.
+Pick ONE of these.
+
+**Telegram (easiest on iPhone):**
+1. Install Telegram. Search **@BotFather** → tap Start → send `/newbot` →
+   follow prompts (name it anything). It gives you a **token** like
+   `8123456:AAH...` — copy it.
+2. Search your new bot by the name you gave it → tap **Start** and send it any
+   message (this lets it message you back).
+3. Get your **chat id**: search **@userinfobot** → tap Start. It replies with
+   your ID (a number like `123456789`). That's your chat id.
+4. In VALEV → **AUTO tab**: paste the **token** and the **chat id** into the
+   Telegram fields → **save settings** → tap **test alerts**. Your phone should
+   buzz with "VALEV test". Done — every EV+ find now comes to Telegram.
+
+**Discord (if you prefer):**
+Any server you own → a channel's **Edit → Integrations → Webhooks → New
+Webhook → Copy URL** → paste into AUTO settings → save → test alerts.
+
+Once alerts work, set autopilot **ON** and you're done — signals arrive on
+their own.
 
 ## 5. Odds — automatic by default
 
