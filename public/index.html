@@ -11,7 +11,7 @@
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="manifest" href="/manifest.json">
-<title>VALEV v7.28 — kill-prop engine (local)</title>
+<title>VALEV v8.0 — Valorant EV engine (local)</title>
 <style>
 :root{
   --bg:#0a0d15; --panel:#0e1320; --card:#121927; --card2:#0d1220;
@@ -314,7 +314,7 @@ pre.health{font:10px/1.6 var(--mono);color:var(--muted);background:var(--card2);
 <div class="wrap">
   <div class="hdr">
     <span class="logo"><i>●</i> VALEV</span>
-    <span class="vbadge">v7.28 · LOCAL ENGINE</span>
+    <span class="vbadge">v8.0 · LOCAL ENGINE</span>
     <span class="dot" id="dot" title="engine status"></span>
     <span class="stamp" id="stamp"></span>
     <span class="hspace"></span>
@@ -329,7 +329,7 @@ pre.health{font:10px/1.6 var(--mono);color:var(--muted);background:var(--card2);
   <div id="main"></div>
 </div>
 <div class="foot"><div class="wrap">
-  <span>Schedule &amp; logs: <b style="color:var(--muted)">vlr.gg box scores, parsed by your local server</b> · zero AI in the data path · model: v6 hit-rate engine (unchanged)</span>
+  <span>Schedule, logs &amp; rounds: <b style="color:var(--muted)">vlr.gg box scores + round strips, parsed by your local server</b> · zero AI in the data path · props: v6 hit-rate engine · match markets: round-DP model</span>
   <span>18+ · informational only · bet responsibly</span>
 </div></div>
 <div id="modal-root"></div>
@@ -1263,12 +1263,14 @@ async function loadResults(force){
 /* ── shell renderers ───────────────────────────── */
 function renderTabs(){
   var cc=cartCount();
-  var T=[["sched","SCHEDULE"],["res","RESULTS"],["cart","CART"+(cc?" ("+cc+")":"")],["bets","BET SHEET"],["lookup","PLAYER LOOKUP"]];
+  var aq=(AUTO.data&&AUTO.data.state&&AUTO.data.state.queue)?AUTO.data.state.queue.length:0;
+  var T=[["sched","SCHEDULE"],["auto","AUTO"+(aq?" ("+aq+")":"")],["res","RESULTS"],["cart","CART"+(cc?" ("+cc+")":"")],["bets","BET SHEET"],["lookup","PLAYER LOOKUP"]];
   $("tabs").innerHTML=T.map(function(t){
     return '<button class="tabbtn'+(S.tab===t[0]?" active":"")+'" data-tab="'+t[0]+'">'+t[1]+'</button>';}).join("");
   $("tabs").querySelectorAll(".tabbtn").forEach(function(b){
     b.onclick=function(){S.tab=b.dataset.tab;S.page="home";renderAll();
-      if(S.tab==="res"&&!S.results)loadResults();};});}
+      if(S.tab==="res"&&!S.results)loadResults();
+      if(S.tab==="auto")loadAuto();};});}
 function renderDayBar(){
   var bar=$("daybar");
   if(S.tab!=="sched"||S.page!=="home"){bar.innerHTML="";return;}
@@ -1286,7 +1288,7 @@ function renderDayBar(){
     b.onclick=function(){S.day=b.dataset.day;S.page="home";renderAll();};});}
 function renderTierBar(){
   var bar=$("tierbar");
-  if(S.page!=="home"||S.tab==="lookup"||S.tab==="bets"||S.tab==="cart"){bar.innerHTML="";return;}
+  if(S.page!=="home"||S.tab==="lookup"||S.tab==="bets"||S.tab==="cart"||S.tab==="auto"){bar.innerHTML="";return;}
   var T=[["ALL","ALL"],["EWC","EWC"],["VCT","VCT"],["CHL","CHALLENGERS"],["GC","GAME CHANGERS"],["OTH","OTHER"]];
   bar.innerHTML=T.map(function(t){
     return '<button class="tchip'+(S.tier===t[0]?" active":"")+'" data-t="'+t[0]+'">'+t[1]+'</button>';}).join("");
@@ -1382,13 +1384,328 @@ function renderAllInner(){
     var bs=betStats();
     $("stamp").textContent=bs.settled?(bs.wins+"W-"+bs.losses+"L · "+pctS(bs.winRate,0)):"";
     renderBets(m);
+  }else if(S.tab==="auto"){
+    $("stamp").textContent=AUTO.data&&AUTO.data.state&&AUTO.data.state.scanned_at?("scanned "+ago(AUTO.data.state.scanned_at)):"";
+    renderAuto(m);
   }else{renderLookup(m);}}
+
+/* ═══════════════ v8 — MATCH / MAP MARKETS ═══════════════ */
+var MM={busy:false,err:null,model:null,matchId:null,odds:null,in:{},lock:[],open:{match:true}};
+var AUTO={busy:false,err:null,data:null,at:0,msg:""};
+function mmReset(mid){if(MM.matchId!==mid){MM.model=null;MM.err=null;MM.odds=null;MM.in={};MM.lock=[];MM.open={match:true};MM.matchId=mid;}}
+async function loadMatchOdds(){
+  try{MM.odds=await api("/api/odds?match="+encodeURIComponent(S.matchId));}catch(_){MM.odds=null;}}
+async function loadMatchModel(){
+  if(MM.busy)return;
+  MM.busy=true;MM.err=null;renderAll();
+  try{
+    var locks=(MM.lock||[]).filter(Boolean);
+    var url="/api/match/model?id="+encodeURIComponent(S.matchId)+(locks.length?("&maps="+encodeURIComponent(locks.join(","))):"");
+    MM.model=await api(url);
+    MM.matchId=S.matchId;
+    await loadMatchOdds();
+  }catch(e){MM.err=e.message;}
+  MM.busy=false;renderAll();}
+function mmKey(market,scope,sel,line){return market+"|"+scope+"|"+sel+"|"+(line==null?"":line);}
+function mmStoredOdds(market,scope,sel,line){
+  if(!MM.odds||!MM.odds.rows)return null;
+  var hit=null;
+  MM.odds.rows.forEach(function(r){
+    if(r.market!==market||(r.scope||"match")!==scope||r.sel!==sel)return;
+    var la=(r.line==null?"":+r.line),lb=(line==null?"":+line);
+    if(String(la)!==String(lb))return;
+    if(!hit||r.odds>hit.odds)hit=r;   // best price across books
+  });
+  return hit;}
+function mmRowHTML(row){
+  var key=mmKey(row.market,row.scope,row.sel,row.line);
+  var stored=mmStoredOdds(row.market,row.scope,row.sel,row.line);
+  var typed=MM.in[key];
+  var oddsStr=(typed!==undefined&&typed!=="")?typed:(stored?String(stored.odds):"");
+  var o=parseOdds(oddsStr);
+  var ev=o?calcEV(row.p,o):null;
+  var fair=row.p>0?(1/row.p):null;
+  var evTxt="";
+  if(o){
+    var sg=sugStake(row.p,o);
+    evTxt='<span style="color:'+evCol(ev)+';font-weight:800">'+evS(ev)+'</span>'+
+      (ev>0.03?' <span style="color:var(--dim)">· stake '+fmtMoney(sg.amt)+'</span>':'');
+  }else if(fair){
+    evTxt='<span style="color:var(--dim)">fair '+fair.toFixed(2)+'</span>';}
+  return '<div class="sugg-row" style="padding:7px 0">'+
+    '<div class="sugleft" style="min-width:150px"><span class="who" style="font-size:11.5px">'+esc(row.label)+'</span>'+
+      '<div class="thr">model <b>'+pctS(row.p,1)+'</b>'+(row.conf?' · <span style="color:'+confCol(row.conf)+'">'+esc(row.conf)+'</span>':'')+
+      (row.note?' · <span style="color:var(--amber)">'+esc(row.note)+'</span>':'')+
+      (stored&&!typed?' · <span style="color:var(--cyan)">'+esc(stored.book||"book")+' '+(+stored.odds).toFixed(2)+'</span>':'')+'</div></div>'+
+    '<div class="sgin"><input data-mmin="'+esc(key)+'" value="'+esc(oddsStr)+'" placeholder="odds" style="width:64px">'+
+    '<span class="sgev" data-mmev="'+esc(key)+'">'+evTxt+'</span>'+
+    '<button class="use-btn" data-mmlog="'+esc(key)+'"'+(o?"":" disabled")+'>log bet</button></div>'+
+  '</div>';}
+function mmBuildRows(){
+  var M=MM.model;if(!M)return{groups:[],hot:[]};
+  var t=M.teams,s=M.series||{},bo=M.best_of||3;
+  var rows=[];
+  function push(group,label,market,scope,sel,line,p,conf,note){
+    if(p==null)return;
+    rows.push({group:group,label:label,market:market,scope:scope,sel:sel,line:line,
+      p:Math.min(0.99,Math.max(0.01,p)),conf:conf||M.conf,note:note||null});}
+  push("match","WIN — "+t[0],"moneyline","match","A",null,s.p_match);
+  push("match","WIN — "+t[1],"moneyline","match","B",null,1-s.p_match);
+  var tm=s.total_maps||{};
+  if(bo===3&&tm["o2.5"]!=null){
+    push("match","Total maps OVER 2.5","total_maps","match","over",2.5,tm["o2.5"]);
+    push("match","Total maps UNDER 2.5","total_maps","match","under",2.5,1-tm["o2.5"]);}
+  if(bo===5&&tm["o3.5"]!=null){
+    push("match","Total maps OVER 3.5","total_maps","match","over",3.5,tm["o3.5"]);
+    push("match","Total maps UNDER 3.5","total_maps","match","under",3.5,1-tm["o3.5"]);
+    push("match","Total maps OVER 4.5","total_maps","match","over",4.5,tm["o4.5"]);
+    push("match","Total maps UNDER 4.5","total_maps","match","under",4.5,1-tm["o4.5"]);}
+  Object.keys(s.handicap||{}).forEach(function(k){
+    var parts=k.split(":"),team=parts[0]==="A"?t[0]:t[1],ln=parseFloat(parts[1]);
+    push("match",team+" "+(ln>0?"+":"")+ln+" maps","map_handicap","match",parts[0],ln,s.handicap[k]);});
+  Object.keys(s.cs||{}).sort().forEach(function(k){
+    push("score","Correct score "+k.split("-")[0]+"–"+k.split("-")[1],"correct_score","match",k,null,s.cs[k]);});
+  (M.maps_order||[]).slice(0,bo).forEach(function(mapName,i){
+    var pm=(M.per_map||{})[mapName];if(!pm)return;
+    var sc="map"+(i+1),g="map"+(i+1);
+    var locked=M.locked_maps&&M.locked_maps[i];
+    var note=locked?null:"predicted veto";
+    push(g,"Map "+(i+1)+" WIN — "+t[0],"map_winner",sc,"A",null,pm.p_win,pm.conf,note);
+    push(g,"Map "+(i+1)+" WIN — "+t[1],"map_winner",sc,"B",null,1-pm.p_win,pm.conf,note);
+    var lines=Object.keys(pm.round_totals||{}).map(parseFloat).sort(function(a,b){return a-b;});
+    var mid=lines.filter(function(l){return Math.abs(l-pm.exp_rounds)<=1.6;});
+    (mid.length?mid:lines.slice(2,4)).forEach(function(l){
+      var po=parseFloat(pm.round_totals[String(l)]);
+      push(g,"Map "+(i+1)+" rounds OVER "+l,"round_total",sc,"over",l,po,pm.conf,note);
+      push(g,"Map "+(i+1)+" rounds UNDER "+l,"round_total",sc,"under",l,1-po,pm.conf,note);});
+    [-4.5,-2.5,-1.5,1.5,2.5,4.5].forEach(function(l){
+      var pa=parseFloat((pm.round_hcap||{})[String(l)]);
+      if(isNaN(pa))return;
+      push(g,t[0]+" "+(l>0?"+":"")+l+" rounds (map "+(i+1)+")","round_handicap",sc,"A",l,pa,pm.conf,note);});
+    push(g,"Map "+(i+1)+" pistol R1 — "+t[0],"pistol",sc,"A",null,pm.p_pistol,"LOW",note);
+    push(g,"Map "+(i+1)+" pistol R1 — "+t[1],"pistol",sc,"B",null,1-pm.p_pistol,"LOW",note);
+    push(g,"Map "+(i+1)+" OVERTIME yes","overtime",sc,"yes",null,pm.p_ot,"LOW",note);
+    push(g,"Map "+(i+1)+" OVERTIME no","overtime",sc,"no",null,1-pm.p_ot,"LOW",note);});
+  // hot list: rows with known odds and EV >= 3%
+  var hot=[];
+  rows.forEach(function(r){
+    var key=mmKey(r.market,r.scope,r.sel,r.line);
+    var stored=mmStoredOdds(r.market,r.scope,r.sel,r.line);
+    var typed=MM.in[key];
+    var o=parseOdds((typed!==undefined&&typed!=="")?typed:(stored?String(stored.odds):""));
+    if(!o)return;
+    var ev=calcEV(r.p,o);
+    if(ev!=null&&ev>=0.03&&(r.conf==="HIGH"||r.conf==="MEDIUM"))hot.push({row:r,ev:ev,odds:o});});
+  hot.sort(function(a,b){return b.ev-a.ev;});
+  return{rows:rows,hot:hot};}
+function teamRoundCardHTML(pr){
+  if(!pr)return"";
+  function b(x,dp){return x==null?"—":(x*100).toFixed(dp==null?1:dp)+"%";}
+  var maps=Object.keys(pr.per_map_wr||{}).map(function(m){var v=pr.per_map_wr[m];return{m:m,wr:v.wr,n:v.n};})
+    .filter(function(x){return x.n>=1.5&&x.wr!=null;}).sort(function(a,b){return b.wr-a.wr;});
+  var best=maps.slice(0,2).map(function(x){return x.m+" "+b(x.wr,0);}).join(" · ");
+  var worst=maps.slice(-2).reverse().map(function(x){return x.m+" "+b(x.wr,0);}).join(" · ");
+  return '<div class="evbox"><div class="lbl">'+esc(pr.name||"?")+' — round profile ('+pr.maps_n+' maps'+(pr.newest_ts?', newest '+ago(pr.newest_ts):'')+')</div>'+
+    '<div class="thr">round share <b>'+b(pr.round_share)+'</b> · attack <b>'+b(pr.atk_share)+'</b> / defense <b>'+b(pr.def_share)+'</b><br>'+
+    'pistols <b>'+b(pr.pistol_share)+'</b> · overtime rate '+b(pr.ot_rate,0)+' · close maps '+b(pr.close_rate,0)+' · map W/L '+b(pr.map_wr,0)+'<br>'+
+    (best?('best: '+esc(best)+(worst&&worst!==best?' · worst: '+esc(worst):'')):'')+'</div></div>';}
+function matchModelHTML(){
+  if(!S.match)return"";
+  var html='<div class="secline"></div><div class="sect">MATCH BETS <span class="note">— winner / maps / handicaps / round totals, priced from both teams’ real round data</span></div>';
+  if(MM.err)html+='<div class="errbox">'+esc(MM.err)+'</div>';
+  if(!MM.model||MM.matchId!==S.matchId){
+    html+='<button class="bigbtn" id="mm-go"'+(MM.busy?" disabled":"")+'>'+
+      (MM.busy?'<span class="spinner">◌</span> pricing… first run pulls ~24 box scores (1–2 min), instant after':
+      '🎯 PRICE MATCH MARKETS — fetch both teams’ round-level data & price everything')+'</button>';
+    return html;}
+  var M=MM.model,t=M.teams,built=mmBuildRows();
+  // team profiles
+  html+='<div class="evgrid">'+teamRoundCardHTML((M.profiles||[])[0])+teamRoundCardHTML((M.profiles||[])[1])+'</div>';
+  // headline
+  var pA=M.series.p_match;
+  html+='<div class="bestbet" style="margin-bottom:10px"><div><span class="lbl">MODEL — match winner ('+esc(M.conf)+' trust)</span><br>'+
+    '<b style="font-size:15px">'+esc(t[0])+' '+pctS(pA,1)+'</b> (fair '+(1/pA).toFixed(2)+') · '+
+    '<b style="font-size:15px">'+esc(t[1])+' '+pctS(1-pA,1)+'</b> (fair '+(1/(1-pA)).toFixed(2)+')'+
+    '<div class="thr">bo'+M.best_of+' · maps '+(M.locked_maps?'locked: ':'predicted: ')+esc((M.maps_order||[]).slice(0,M.best_of).join(" → "))+
+    (M.match&&M.match.veto_note?'<br>veto: '+esc(M.match.veto_note):'')+'</div></div></div>';
+  // veto lock selects
+  var pool=Object.keys(M.per_map||{});
+  html+='<div class="box" style="padding:9px 12px"><span class="lbl">LOCK THE VETO (optional — exact pricing once picks are out)</span><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:5px">';
+  for(var li=0;li<M.best_of;li++){
+    html+='<select data-mmlock="'+li+'" style="width:auto;min-width:100px"><option value="">map '+(li+1)+': auto</option>'+
+      pool.map(function(mp){return '<option'+((MM.lock[li]||"")===mp?" selected":"")+'>'+esc(mp)+'</option>';}).join("")+'</select>';}
+  html+='<button class="mini-btn" id="mm-relock">re-price</button><button class="mini-btn" id="mm-refresh" title="drop cache and re-pull team data">⟳</button></div></div>';
+  // hot list
+  if(built.hot.length){
+    html+='<div class="sugg" style="border-color:#00e67655"><div class="lbl" style="color:var(--green)">EV+ RIGHT NOW — model vs the odds it can see (pasted/typed/provider)</div>';
+    built.hot.forEach(function(h){html+=mmRowHTML(h.row);});
+    html+='</div>';}
+  // grouped board
+  var groups=[["match","MATCH MARKETS"],["score","CORRECT SCORE"]];
+  (M.maps_order||[]).slice(0,M.best_of).forEach(function(mp,i){
+    groups.push(["map"+(i+1),"MAP "+(i+1)+" — "+mp.toUpperCase()+((M.locked_maps&&M.locked_maps[i])?"":" (predicted)")]);});
+  groups.forEach(function(g){
+    var open=!!MM.open[g[0]];
+    var gr=built.rows.filter(function(r){return r.group===g[0];});
+    if(!gr.length)return;
+    html+='<div class="sugg"><button class="det-tgl" data-mmgrp="'+g[0]+'" style="font-size:11px;font-weight:800;color:var(--white);width:100%;text-align:left;padding:2px 0">'+esc(g[1])+' '+(open?"▴":"▾")+' <span style="color:var(--dim);font-weight:400">('+gr.length+' markets)</span></button>';
+    if(open)gr.forEach(function(r){html+=mmRowHTML(r);});
+    html+='</div>';});
+  // receipts
+  var open=!!MM.open._receipts;
+  html+='<div class="box"><button class="det-tgl" data-mmgrp="_receipts" style="width:100%;text-align:left">'+(open?"hide":"show")+' the working — per-map round probabilities & receipts ▾</button>';
+  if(open){
+    html+='<table class="ttable">';
+    Object.keys(M.per_map).forEach(function(mp){
+      var pm=M.per_map[mp],rc=pm.receipt||{};
+      html+='<tr><td class="tn2">'+esc(mp)+' <span style="color:'+confCol(pm.conf)+'">'+esc(pm.conf)+'</span></td>'+
+        '<td class="tv2">P('+esc(t[0])+') '+pctS(pm.p_win,1)+' · atk-round '+pctS(pm.p_att,1)+' / def-round '+pctS(pm.p_def,1)+
+        ' · ~'+pm.exp_rounds.toFixed(1)+' rounds · OT '+pctS(pm.p_ot,0)+
+        ((rc.h2h&&rc.h2h.shift_pp)?' · h2h '+(rc.h2h.shift_pp>0?"+":"")+rc.h2h.shift_pp+'pp ('+rc.h2h.maps+' maps)':'')+'</td></tr>';});
+    html+='</table><div class="note" style="margin-top:6px">Chain: time-decayed attack/defense round rates (shrunk toward the team’s overall, then the league 50%) → env-adjusted log5 vs this opponent → exact first-to-13 dynamic program (+OT pairs) → series DP over the veto. Veto = '+(M.locked_maps?'locked maps':'2000 Monte-Carlo sims of pick/ban history × map strength')+'. Every number above is from parsed vlr.gg round strips.</div>';}
+  html+='</div>';
+  return html;}
+function bindMatchModel(){
+  var go=$("mm-go");if(go)go.onclick=loadMatchModel;
+  var rl=$("mm-relock");if(rl)rl.onclick=function(){MM.model=null;loadMatchModel();};
+  var rf=$("mm-refresh");if(rf)rf.onclick=async function(){
+    try{await api("/api/cache/clear");}catch(_){}
+    MM.model=null;loadMatchModel();};
+  document.querySelectorAll("[data-mmlock]").forEach(function(sel){
+    sel.onchange=function(){MM.lock[+sel.dataset.mmlock]=sel.value;};});
+  document.querySelectorAll("[data-mmgrp]").forEach(function(b){
+    b.onclick=function(){MM.open[b.dataset.mmgrp]=!MM.open[b.dataset.mmgrp];renderAll();};});
+  document.querySelectorAll("[data-mmin]").forEach(function(inp){
+    inp.oninput=function(){
+      MM.in[inp.dataset.mmin]=inp.value;
+      var parts=inp.dataset.mmin.split("|");
+      var built=mmBuildRows();
+      var row=built.rows.find(function(r){return mmKey(r.market,r.scope,r.sel,r.line)===inp.dataset.mmin;});
+      var el=document.querySelector('[data-mmev="'+CSS.escape(inp.dataset.mmin)+'"]');
+      if(!row||!el)return;
+      var o=parseOdds(inp.value);
+      if(!o){el.innerHTML='<span style="color:var(--dim)">fair '+(1/row.p).toFixed(2)+'</span>';return;}
+      var ev=calcEV(row.p,o),sg=sugStake(row.p,o);
+      el.innerHTML='<span style="color:'+evCol(ev)+';font-weight:800">'+evS(ev)+'</span>'+(ev>0.03?' <span style="color:var(--dim)">· stake '+fmtMoney(sg.amt)+'</span>':'');
+      var lg=document.querySelector('[data-mmlog="'+CSS.escape(inp.dataset.mmin)+'"]');
+      if(lg)lg.disabled=false;};});
+  document.querySelectorAll("[data-mmlog]").forEach(function(b){
+    b.onclick=function(){
+      var key=b.dataset.mmlog,built=mmBuildRows();
+      var row=built.rows.find(function(r){return mmKey(r.market,r.scope,r.sel,r.line)===key;});
+      if(!row)return;
+      var stored=mmStoredOdds(row.market,row.scope,row.sel,row.line);
+      var typed=MM.in[key];
+      var o=parseOdds((typed!==undefined&&typed!=="")?typed:(stored?String(stored.odds):""));
+      if(!o)return;
+      var sg=sugStake(row.p,o);
+      addBet({player:row.label,side:row.market.toUpperCase().replace("_"," "),line:row.line!=null?row.line:"",
+        map:row.scope!=="match"?row.scope:"",agent:"",match:currentMatchLabel(),
+        book:(stored&&!typed)?(stored.book||""):"",odds:o,stake:sg.amt,modelP:row.p,
+        evPct:calcEV(row.p,o),conf:row.conf});
+      b.textContent="✓ logged";b.disabled=true;};});}
+
+/* ═══════════════ v8 — AUTOPILOT TAB ═══════════════ */
+async function loadAuto(){
+  AUTO.busy=true;renderAll();
+  try{AUTO.data=await api("/api/autopilot");AUTO.at=Date.now();AUTO.err=null;}
+  catch(e){AUTO.err=e.message;}
+  AUTO.busy=false;renderAll();}
+function renderAuto(m){
+  var d=AUTO.data,html='<div class="sect" style="margin-top:6px">AUTOPILOT <span class="note">— the engine scans, prefetches, prices and alerts on its own; you place the bets</span></div>';
+  if(AUTO.err)html+='<div class="errbox">'+esc(AUTO.err)+'</div>';
+  if(!d){html+='<div class="empty">'+(AUTO.busy?'<span class="spinner">◌</span> loading…':'Loading autopilot state…')+'</div>';m.innerHTML=html;if(!AUTO.busy&&!AUTO.err)loadAuto();return;}
+  var cfg=d.cfg||{},st=d.state||{};
+  var scannedAgo=st.scanned_at?ago(st.scanned_at):"never";
+  html+='<div class="statgrid">'+
+    '<div class="stat"><div class="sk">Status</div><div class="sv" style="color:'+(cfg.enabled?"var(--green)":"var(--dim)")+'">'+(cfg.enabled?"ON":"OFF")+(d.busy?' · scanning…':'')+'</div></div>'+
+    '<div class="stat"><div class="sk">Last scan</div><div class="sv">'+esc(scannedAgo)+'</div></div>'+
+    '<div class="stat"><div class="sk">EV+ in queue</div><div class="sv" style="color:'+((st.queue||[]).length?"var(--green)":"var(--white)")+'">'+(st.queue||[]).length+'</div></div>'+
+    '<div class="stat"><div class="sk">Matches priced</div><div class="sv">'+(st.matches||[]).length+'</div></div></div>';
+  if(d.last_error)html+='<div class="errbox">last scan error: '+esc(d.last_error)+'</div>';
+  if(AUTO.msg)html+='<div class="banner info">'+esc(AUTO.msg)+'</div>';
+  // config
+  html+='<div class="box"><span class="lbl">SETTINGS (saved on the engine — apply on every scan)</span>';
+  html+='<div class="g3" style="margin-top:8px">'+
+    '<div><div class="lbl">autopilot</div><select id="ap-en"><option value="0"'+(cfg.enabled?"":" selected")+'>OFF</option><option value="1"'+(cfg.enabled?" selected":"")+'>ON — scan every interval</option></select></div>'+
+    '<div><div class="lbl">interval (min)</div><input id="ap-int" value="'+esc(cfg.interval_min)+'"></div>'+
+    '<div><div class="lbl">lookahead (hours)</div><input id="ap-look" value="'+esc(cfg.lookahead_h)+'"></div></div>';
+  html+='<div class="g3">'+
+    '<div><div class="lbl">min EV to queue</div><select id="ap-ev">'+[["0.02","2%"],["0.03","3%"],["0.05","5%"],["0.08","8%"]].map(function(x){return '<option value="'+x[0]+'"'+((+x[0])===(+cfg.min_ev)?" selected":"")+'>'+x[1]+'</option>';}).join("")+'</select></div>'+
+    '<div><div class="lbl">min trust</div><select id="ap-conf"><option'+(cfg.min_conf==="MEDIUM"?" selected":"")+'>MEDIUM</option><option'+(cfg.min_conf==="HIGH"?" selected":"")+'>HIGH</option></select></div>'+
+    '<div><div class="lbl">tiers scanned</div><div style="display:flex;gap:8px;flex-wrap:wrap;padding-top:6px">'+["EWC","VCT","CHL","GC"].map(function(tr){
+      return '<label style="font-size:11px"><input type="checkbox" data-aptier="'+tr+'" style="width:auto"'+((cfg.tiers||[]).indexOf(tr)>-1?" checked":"")+'> '+tr+'</label>';}).join("")+'</div></div></div>';
+  html+='<div class="g2">'+
+    '<div><div class="lbl">Telegram bot token (via @BotFather)</div><input id="ap-tgt" placeholder="123456:ABC…" value="'+esc((cfg.notify||{}).telegram_token||"")+'"></div>'+
+    '<div><div class="lbl">Telegram chat id</div><input id="ap-tgc" placeholder="e.g. 123456789" value="'+esc((cfg.notify||{}).telegram_chat||"")+'"></div></div>';
+  html+='<div class="g2">'+
+    '<div><div class="lbl">Discord webhook URL</div><input id="ap-dc" placeholder="https://discord.com/api/webhooks/…" value="'+esc((cfg.notify||{}).discord_url||"")+'"></div>'+
+    '<div><div class="lbl">Odds API — custom JSON URL (optional, {team1}/{team2}/{id}/{date})</div><input id="ap-cu" placeholder="https://your-endpoint/odds?m={team1}-vs-{team2}" value="'+esc((cfg.providers||{}).custom_url||"")+'"></div></div>';
+  html+='<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px">'+
+    '<button class="use-btn" id="ap-save">save settings</button>'+
+    '<button class="mini-btn" id="ap-scan"'+(d.busy?" disabled":"")+'>'+(d.busy?"scanning…":"⚡ scan now")+'</button>'+
+    '<button class="mini-btn" id="ap-test">test alerts</button>'+
+    '<button class="mini-btn" id="ap-reload">⟳ refresh</button></div>';
+  html+='<div class="note" style="margin-top:8px">With an odds URL configured this is hands-free: scan → price → EV check → Telegram ping. Without one, the autopilot still prefetches every log and prices every market on schedule — you paste the odds when you sit down and the answers are instant. It never places bets: that’s your finger, your discipline, on purpose.</div></div>';
+  // queue
+  html+='<div class="sect">EV+ QUEUE <span class="note">— every find still shows its receipts in the match view before you bet</span></div>';
+  var q=st.queue||[];
+  if(!q.length)html+='<div class="empty">Nothing EV+ found yet. It fills as scans see odds (paste some, or configure the odds URL).</div>';
+  else{
+    html+='<div style="overflow-x:auto"><table class="btable"><tr><th>match</th><th>market</th><th>pick</th><th>odds</th><th>model</th><th>EV</th><th>trust</th><th>stake</th><th></th></tr>';
+    q.forEach(function(r,i){
+      var stake=Math.round((r.kelly||0)*bankNow());
+      html+='<tr><td style="color:var(--white)">'+esc(r.match)+'<br><span style="color:var(--dim);font-size:9px">'+esc(r.event||"")+' · '+(r.ts?fmtDT(r.ts):"")+'</span></td>'+
+        '<td>'+esc(r.market)+(r.scope!=="match"?" · "+esc(r.scope):"")+(r.note?'<br><span style="color:var(--amber);font-size:9px">'+esc(r.note)+'</span>':'')+'</td>'+
+        '<td style="color:var(--white);font-weight:700">'+esc(r.sel_label)+(r.line!=null?" "+(r.line>0?"+":"")+r.line:"")+'</td>'+
+        '<td>'+(+r.odds).toFixed(2)+'<br><span style="color:var(--dim);font-size:9px">'+esc(r.book||"")+'</span></td>'+
+        '<td>'+pctS(r.model_p,1)+'</td>'+
+        '<td style="color:'+evCol(r.ev)+';font-weight:800">'+evS(r.ev)+'</td>'+
+        '<td style="color:'+confCol(r.conf)+'">'+esc(r.conf)+'</td>'+
+        '<td>'+fmtMoney(stake)+'</td>'+
+        '<td><button class="stbtn" data-apopen="'+esc(r.match_id)+'">open</button> <button class="stbtn w" data-aplog="'+i+'">log</button></td></tr>';});
+    html+='</table></div>';}
+  // scan log + matches
+  html+='<div class="box" style="margin-top:10px"><span class="lbl">SCAN LOG</span><pre class="health" style="margin-top:6px">'+esc((st.log||[]).slice(0,12).join("\n")||"—")+'</pre></div>';
+  m.innerHTML=html;
+  var en=$("ap-save");if(en)en.onclick=async function(){
+    var tiers=[];document.querySelectorAll("[data-aptier]").forEach(function(c){if(c.checked)tiers.push(c.dataset.aptier);});
+    var patch={enabled:$("ap-en").value==="1",interval_min:+($("ap-int").value)||12,
+      lookahead_h:+($("ap-look").value)||30,min_ev:+($("ap-ev").value)||0.03,
+      min_conf:$("ap-conf").value,tiers:tiers,
+      notify:{telegram_chat:$("ap-tgc").value.trim(),discord_url:$("ap-dc").value.trim()},
+      providers:{custom_url:$("ap-cu").value.trim()}};
+    var tok=$("ap-tgt").value.trim();
+    if(tok&&tok.indexOf("…")===-1)patch.notify.telegram_token=tok;
+    try{await apiPost("/api/autopilot/config",patch);AUTO.msg="saved ✓";}
+    catch(e){AUTO.msg="save failed: "+e.message;}
+    loadAuto();};
+  var sc=$("ap-scan");if(sc)sc.onclick=async function(){
+    try{await apiPost("/api/autopilot/scan",{});AUTO.msg="scan started — refresh in ~1 min";}catch(e){AUTO.msg="scan failed: "+e.message;}
+    setTimeout(loadAuto,4000);renderAll();};
+  var ts=$("ap-test");if(ts)ts.onclick=async function(){
+    try{var r=await apiPost("/api/notify/test",{});AUTO.msg="alert test: "+JSON.stringify(r.result);}catch(e){AUTO.msg="test failed: "+e.message;}
+    renderAll();};
+  var rl=$("ap-reload");if(rl)rl.onclick=loadAuto;
+  document.querySelectorAll("[data-apopen]").forEach(function(b){
+    b.onclick=function(){S.tab="sched";openMatch(b.dataset.apopen);};});
+  document.querySelectorAll("[data-aplog]").forEach(function(b){
+    b.onclick=function(){
+      var r=(AUTO.data.state.queue||[])[+b.dataset.aplog];if(!r)return;
+      addBet({player:r.sel_label+(r.line!=null?" "+(r.line>0?"+":"")+r.line:""),
+        side:(r.market||"").toUpperCase().replace("_"," "),line:r.line!=null?r.line:"",
+        map:r.scope!=="match"?r.scope:"",agent:"",match:r.match,book:r.book||"",
+        odds:r.odds,stake:Math.round((r.kelly||0)*bankNow()),modelP:r.model_p,
+        evPct:r.ev,conf:r.conf});
+      b.textContent="✓";b.disabled=true;};});}
 
 /* ═══════════════ MATCH DETAIL ═══════════════ */
 async function openMatch(mid){
   S.page="detail";S.matchId=mid;S.match=null;S.matchErr=null;S.matchBusy=true;S.progress=null;
   S.vetoMap=null;S.anaNotes="";
   if(OCR.matchId!==mid){OCR.result=null;OCR.err=null;OCR.matchId=mid;}
+  mmReset(mid);
+  loadMatchOdds().then(function(){renderAll();}).catch(function(){});
   restoreAnalysis(mid);   // yesterday's screenshots + veto + odds come back if <24h old
   CK={pid:null,slug:"",name:"",team:"",opp:"",line:"",map:"",agent:"(auto)",over:"",under:"",searchOpen:false,sq:"",sres:null,serr:null,manOpen:false,logOpen:null,logSaved:false,twoMap:false,map2:"",starSaved:false,grid:""};
   window.scrollTo(0,0);renderAll();
@@ -1417,6 +1734,8 @@ function playerByPid(pid){return matchPlayers().find(function(p){return p.pid===
 
 async function fetchAllLogs(){
   var ps=matchPlayers();if(!ps.length)return;
+  // match markets price in parallel — same box scores, shared server cache
+  if(!MM.model&&!MM.busy)loadMatchModel();
   S.progress={done:0,total:ps.length,current:ps[0].name};renderAll();
   for(var i=0;i<ps.length;i++){
     S.progress.current=ps[i].name;updateProgress();
@@ -1608,7 +1927,7 @@ function ocrPanelHTML(){
   var html='<div class="box" style="border-color:#8b5cf644;background:#8b5cf608;margin-bottom:12px">'+
     '<div class="lbl" style="color:var(--violet)">\ud83d\udccb GET THE ODDS IN \u2014 paste the page (exact) or screenshot it</div>'+
     '<div class="note" style="margin:2px 0 6px;line-height:1.8"><b style="color:var(--white)">Fastest &amp; 100% accurate:</b> paste the book page\u2019s <b>text</b> below \u2014 it comes through exact: every player, line, map tag, no misreads ever. <b>PC:</b> Ctrl+A, Ctrl+C on the Player Props page. <b>iPhone:</b> use a one-time <b>\u201cCopy Odds Page\u201d Shortcut</b> (tap ? above for the 2-minute setup) \u2014 then it\u2019s Share \u2192 Copy Odds Page \u2192 paste here. Partial pastes <b>merge</b>, so section-by-section works too.</div>'+
-    '<textarea id="odds-paste" placeholder="paste the whole Player Props page here\u2026" style="width:100%;min-height:74px;background:#0b0e18;border:1px solid #2a3050;border-radius:8px;color:var(--white);padding:8px;font-size:12px;font-family:var(--mono)"></textarea>'+
+    '<textarea id="odds-paste" placeholder="paste the book\u2019s WHOLE match page here \u2014 player props AND match markets (winner / maps / handicaps / round totals) are read in one go\u2026" style="width:100%;min-height:74px;background:#0b0e18;border:1px solid #2a3050;border-radius:8px;color:var(--white);padding:8px;font-size:12px;font-family:var(--mono)"></textarea>'+
     '<button class="use-btn" id="odds-paste-go" style="margin:6px 0 10px;color:var(--green);border-color:#00e67655">\u26a1 READ THE PASTED ODDS</button>'+
     '<div style="border-top:1px dashed var(--border);margin:2px 0 8px"></div>'+
     '<div class="lbl" style="color:var(--violet);font-size:10px">\ud83d\udcf8 or screenshots (fallback \u2014 OCR can misread)</div>';
@@ -2152,12 +2471,13 @@ function renderDetail(m){
       (fetched>=total&&total?'⟳ Re-check all '+total+' logs (cached 12h — instant unless stale)':'⚡ FETCH REAL MATCH LOGS — all '+total+' players, straight from vlr.gg box scores')+'</button>';
     if(total===0)html+='<div class="warnbox">No rosters found on the team pages — pick players via the Player lookup tab instead.</div>';}
   html+=suggestionsHTML();
+  html+=matchModelHTML();
   // checker
   html+='<div class="secline"></div><div class="sect">CHECK A PROP <span class="note">— your v6 engine: exact-line hit rates, combo-first, small-sample smoothing</span></div>';
   html+='<div id="ck-in"></div><div id="ck-out"></div>';
   html+=boxScoreHTML();
   m.innerHTML=html;
-  bindBack();bindDetail();renderCheckerIn();updateCheckerOut();}
+  bindBack();bindDetail();bindMatchModel();renderCheckerIn();updateCheckerOut();}
 function bindBack(){var b=$("bk");if(b)b.onclick=function(){S.page="home";S.match=null;renderAll();};}
 function bindDetail(){
   var fa=$("fetchall");if(fa)fa.onclick=fetchAllLogs;
@@ -2165,11 +2485,19 @@ function bindDetail(){
   var opg=$("odds-paste-go");
   if(opg)opg.onclick=async function(){
     var ta=$("odds-paste"),tx=ta?ta.value:"";
-    var b=parsePastedOdds(tx);
-    if(!b){OCR.err="Couldn\u2019t find player prop lines in that paste \u2014 copy the page text including the \u201cPlayer \u2026 Total Kills\u201d headers (use the Copy Odds Page shortcut, or paste section by section \u2014 pastes merge).";renderAll();return;}
-    OCR.err=null;OCR.busy=true;renderAll();
-    if(OCR.result&&OCR.matchId===S.matchId)b=mergeOcr(OCR.result,b);   // partial pastes stack up
-    await applyBoard(b);
+    OCR.busy=true;renderAll();
+    // one paste feeds BOTH engines: player props (local parser) + match markets (server store)
+    var b=parsePastedOdds(tx),gotMM=false;
+    try{
+      var mm=await apiPost("/api/odds/paste",{match_id:S.matchId,text:tx});
+      if(mm&&mm.parsed&&mm.parsed.rows&&mm.parsed.rows.length){gotMM=true;MM.odds=mm.stored;}
+    }catch(_){}
+    if(b){
+      if(OCR.result&&OCR.matchId===S.matchId)b=mergeOcr(OCR.result,b);   // partial pastes stack up
+      await applyBoard(b);
+    }
+    if(!b&&!gotMM)OCR.err="Couldn\u2019t find player prop lines or match markets in that paste \u2014 copy the page text including the market headers (\u201cPlayer \u2026 Total Kills\u201d, \u201cMatch Winner\u201d\u2026). Partial pastes merge.";
+    else OCR.err=null;
     if(ta)ta.value="";
     OCR.busy=false;renderAll();};
   var opick=$("ocr-pick"),ofile=$("ocr-file");
@@ -3016,6 +3344,10 @@ function openHelp(){
     G("Composition (xD/xI/xC/xS)","How many Duelists / Initiators / Controllers / Sentinels a team runs. Double-duelist = tempo, tends to inflate kills; utility-heavy = slower, suppresses kills. Shown for judgment, not in the %.")+
     G("Cart","Your shortlist across ALL matches. Tap \u2b50 anywhere to save a pick; each card locks to its map+agent so you can shop a whole slate\u2019s odds in one page.")+
     G("Maps 1\u20132 mode","For total-kills lines across both maps. Built by recombining his real games 8,000 times \u2014 no invented formulas.")+
+    G("MATCH BETS (v8)","Winner, map winners, map/round handicaps, total maps, round totals, correct score, pistols, OT \u2014 priced from both teams\u2019 round-by-round data: attack/defense round rates \u2192 exact first-to-13 math \u2192 series math over the veto. Receipts under \u201cshow the working\u201d.")+
+    G("Round profile","A team\u2019s attack-round % and defense-round % from real round strips, time-decayed (a map 60 days old counts half) and tier-weighted. The raw material for every match market.")+
+    G("Predicted veto","Before picks are out, 2,000 simulations of the ban/pick sequence using each team\u2019s actual veto history \u00d7 how good each map is for them. Lock the real maps in MATCH BETS the second the veto drops \u2014 prices sharpen.")+
+    G("AUTOPILOT (v8)","The engine re-scans the schedule on an interval, prefetches logs and round data for matches inside your window, prices every market, joins any odds it has (pastes or your odds URL) and queues EV+ finds \u2014 with optional Telegram/Discord pings. It never places bets: the last click is yours, by design.")+
   '</div></div>';
   $("hovl").onclick=function(e){if(e.target.id==="hovl")root.innerHTML="";};
   $("hx").onclick=function(){root.innerHTML="";};}

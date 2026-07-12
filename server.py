@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VALEV v7 — local data engine
+VALEV v8 — local data engine
 ============================
 Runs a small web server on your machine that fetches REAL pages from vlr.gg
 (server-side, so no browser CORS limits), parses them, caches them on disk,
@@ -16,11 +16,20 @@ Endpoints (all JSON):
   /api/schedule?pages=2            upcoming + live matches (vlr.gg /matches)
   /api/results?pages=1             recent results
   /api/match?id=553123             one match: teams, UTC time, event, rosters, per-map stats
+                                   + per-round detail + veto, when vlr has them
   /api/team?id=2593                team roster
+  /api/team/rounds?id=2593         team round-level profile (attack/defense/pistol/OT/veto)
   /api/player/search?q=aspas       find a player -> id
-  /api/player/log?id=29873&n=24    REAL per-map log: date/event/opp/map/agent/K/D/rounds/win
+  /api/player/log?id=29873&n=24    REAL per-map log: date/event/opp/map/agent/K/D/FK/ADR/rounds/win
+  /api/match/model?id=553123       priced match markets: winner / maps / handicaps / totals / rounds
+  /api/odds?match=...              stored odds for a match (paste/provider fed)
+  /api/odds/paste  (POST)          parse a pasted odds page into the store
+  /api/autopilot                   background scanner state; POST .../config .../scan
   /api/cache/clear                 wipe disk cache
   /api/debug/fetch?url=...         raw fetch diagnostics (vlr.gg URLs only)
+
+v8 parses BOTH vlr layouts: the 2026 div grid (ovw-table / data-col) and the
+legacy <table mod-overview> markup, so old cached pages keep working.
 """
 
 import base64
@@ -45,6 +54,11 @@ import webbrowser
 import zlib
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import engine_markets as MK
+import engine_odds as OD
+import engine_notify as NT
+import engine_autopilot as AP
 
 socket.setdefaulttimeout(20)  # belt-and-braces: no socket op may hang forever
 
@@ -325,6 +339,37 @@ def utc_str_to_ms(s):
     except Exception:
         return None
 
+def _nrm(s):
+    """lowercase, alphanumeric only — forgiving team/map name comparisons."""
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+def parse_veto_note(note, team_names):
+    """'NRG ban Split; BBL pick Haven; ...; Lotus remains' -> structured steps.
+    team_index resolves against the match's two team names (either direction
+    substring match, so 'BBL' == 'BBL Esports')."""
+    steps = []
+    for part in re.split(r"[;\n]", note or ""):
+        part = part.strip().rstrip(".")
+        if not part:
+            continue
+        m = re.match(r"(.*?)\s+(ban|pick)s?\s+([A-Za-z ]+)$", part, re.I)
+        if m:
+            who = m.group(1).strip()
+            idx = None
+            for i, tn in enumerate(team_names or []):
+                a, b = _nrm(who), _nrm(tn)
+                if a and b and (a in b or b in a):
+                    idx = i
+                    break
+            steps.append({"team": who, "team_index": idx,
+                          "action": m.group(2).lower(), "map": m.group(3).strip().title()})
+            continue
+        m2 = re.match(r"([A-Za-z ]+?)\s+remains?$", part, re.I)
+        if m2:
+            steps.append({"team": None, "team_index": None, "action": "remains",
+                          "map": m2.group(1).strip().title()})
+    return steps or None
+
 def agent_from_cell(cell_html):
     m = re.search(r"agents/([a-z0-9\-]+)\.(?:png|webp|jpg)", cell_html or "", re.I)
     name = None
@@ -459,12 +504,181 @@ def parse_match_page(html, match_id):
         if len(nums) >= 2:
             d["score"] = [int(nums[0]), int(nums[1])]
 
+    vm = re.search(r'match-header-note[^>]*>(.*?)</div>', html, re.S)
+    if vm:
+        note = strip_tags(vm.group(1))
+        if note:
+            d["veto_note"] = note
+            d["veto"] = parse_veto_note(note, [t["name"] for t in d.get("teams") or []])
+
     d["maps"] = _parse_games(html, d.get("teams") or [])
     d["completed"] = bool(d.get("score")) and any(g["players"] for g in d["maps"])
     return d
 
+def _players_from_tables(chunk):
+    """LEGACY layout: two <table mod-overview> per game (pre-2026 vlr, cached pages)."""
+    players = []
+    tpos = [m.start() for m in re.finditer(r"<table[^>]*mod-overview", chunk)]
+    tpos.append(len(chunk))
+    for ti in range(len(tpos) - 1):
+        tchunk = chunk[tpos[ti]:tpos[ti + 1]]
+        for _tr_open, row in blocks_with_class(tchunk, "tr", ""):
+            if "mod-player" not in row:
+                continue
+            pm = re.search(r'href="/player/(\d+)/([^"]*)"(.*?)</a>', row, re.S)
+            if not pm:
+                continue
+            pname_m = re.search(r'class="text-of"[^>]*>(.*?)</div>', pm.group(3), re.S)
+            ptag_m = re.search(r'ge-text-light[^>]*>(.*?)</div>', pm.group(3), re.S)
+            agent_cell = re.search(r'mod-agents(.*?)</td>', row, re.S)
+            def stat(cls):
+                c = re.search(r'mod-vlr-%s(.*?)</td>' % cls, row, re.S)
+                if not c:
+                    return None
+                both = re.search(r'mod-both[^>]*>(.*?)</span>', c.group(1), re.S)
+                return first_int(strip_tags(both.group(1)) if both else strip_tags(c.group(1)))
+            players.append({
+                "player_id": pm.group(1),
+                "name": strip_tags(pname_m.group(1)) if pname_m else pm.group(2),
+                "team_tag": strip_tags(ptag_m.group(1)) if ptag_m else "",
+                "team_index": min(ti, 1),
+                "agent": agent_from_cell(agent_cell.group(1) if agent_cell else ""),
+                "kills": stat("kills"),
+                "deaths": stat("deaths"),
+                "assists": stat("assists"),
+            })
+    return players
+
+
+def _num(s):
+    """'88%' -> 88, '+10' -> 10, '223' -> 223, '1.74' -> 1.74, '' -> None."""
+    s = strip_tags(s or "").replace("%", "").replace("&nbsp;", " ").strip()
+    if not s or s in ("-", "–", "/"):
+        return None
+    try:
+        v = float(s)
+        return int(v) if v == int(v) and "." not in s else v
+    except ValueError:
+        m = re.search(r"-?\d+(?:\.\d+)?", s)
+        return None if not m else (float(m.group(0)) if "." in m.group(0) else int(m.group(0)))
+
+
+def _players_from_ovw(chunk):
+    """2026 layout: two div grids per game (`ovw-table`), one per team. Cells are
+    `data-col` divs/spans holding <span class="side mod-both">v</span> (+ mod-t /
+    mod-ct side splits). Gives K/D/A plus rating, ACS, KAST, ADR, HS%, FK, FD."""
+    players = []
+    tpos = [m.start() for m in re.finditer(r'class="ovw-table"', chunk)]
+    if not tpos:
+        return []
+    tpos.append(len(chunk))
+    for ti in range(len(tpos) - 1):
+        tchunk = chunk[tpos[ti]:tpos[ti + 1]]
+        rpos = [m.start() for m in re.finditer(r'<div class="ovw-row">', tchunk)]
+        rpos.append(len(tchunk))
+        for ri in range(len(rpos) - 1):
+            row = tchunk[rpos[ri]:rpos[ri + 1]]
+            pm = re.search(r'href="/player/(\d+)/([^"]*)"(.*?)</a>', row, re.S)
+            if not pm:
+                continue
+            name_m = re.search(r'ovw-player-name[^>]*>(.*?)</div>', pm.group(3), re.S)
+            tag_m = re.search(r'ovw-player-tag[^>]*>(.*?)</div>', pm.group(3), re.S)
+            agent_cell = re.search(r'ovw-agents(.*?)(?=<div class="ovw-cell|\Z)', row, re.S)
+
+            def cell(col):
+                m = re.search(r'data-col="%s"[^>]*>(.*?)(?=data-col=|\Z)' % col, row, re.S)
+                return m.group(1) if m else ""
+
+            def val(col, side="mod-both"):
+                m = re.search(r'class="side %s[^"]*"[^>]*>\s*([^<]*)<' % side, cell(col))
+                return _num(m.group(1)) if m else None
+
+            def ival(col, side="mod-both"):
+                v = val(col, side)
+                return int(v) if isinstance(v, (int, float)) else None
+
+            p = {
+                "player_id": pm.group(1),
+                "name": strip_tags(name_m.group(1)) if name_m else pm.group(2),
+                "team_tag": strip_tags(tag_m.group(1)) if tag_m else "",
+                "team_index": min(ti, 1),
+                "agent": agent_from_cell(agent_cell.group(1) if agent_cell else ""),
+                "kills": ival("kills"),
+                "deaths": ival("deaths"),
+                "assists": ival("assists"),
+                # v8 extras (None-safe everywhere downstream)
+                "rating": val("rating2"),
+                "acs": ival("acs"),
+                "kast": ival("kast"),
+                "adr": ival("adr"),
+                "hsp": ival("hsp"),
+                "fk": ival("fb"),      # vlr calls first kills "fb" (first blood)
+                "fd": ival("fd"),
+                "kills_atk": ival("kills", "mod-t"),
+                "kills_def": ival("kills", "mod-ct"),
+            }
+            players.append(p)
+    return players
+
+
+def _parse_rounds(chunk):
+    """Round-by-round strip (`vlr-rounds`): for every played round — round number,
+    which team won (0/1 in page order), the WINNER's side (atk/def) and the win
+    method (elim / defuse / boom = spike detonation / time). Upcoming or hidden
+    maps have no strip -> None."""
+    i = chunk.find('class="vlr-rounds"')
+    if i == -1:
+        return None
+    block = chunk[i:]
+    for stopper in ('ovw-filter', 'wf-filter-inset', 'class="vm-stats-game[ "]'):
+        s = block.find(stopper)
+        if s > -1:
+            block = block[:s]
+    cols = [m.start() for m in re.finditer(r'<div class="vlr-rounds-row-col"', block)]
+    cols.append(len(block))
+    rounds = []
+    for ci in range(len(cols) - 1):
+        col = block[cols[ci]:cols[ci + 1]]
+        tm = re.search(r'title="([^"]*)"', col[:80])
+        if not tm or not tm.group(1).strip():
+            continue                      # spacer / unplayed filler squares
+        nm = re.search(r'rnd-num">\s*(\d+)', col)
+        if not nm:
+            continue
+        n = int(nm.group(1))
+        winner, side = None, None
+        for idx, cls in enumerate(re.findall(r'<div class="rnd-sq([^"]*)">', col)[:2]):
+            if "mod-win" in cls:
+                winner = idx
+                side = "def" if "mod-ct" in cls else ("atk" if "mod-t" in cls else None)
+        if winner is None:
+            continue
+        meth = re.search(r'/round/([a-z]+)\.(?:webp|png|svg)', col)
+        rounds.append([n, winner, side, meth.group(1) if meth else None])
+    if not rounds:
+        return None
+    rounds.sort(key=lambda r: r[0])
+    # both teams' sides are fixed within a half; any winner square reveals them
+    s0 = None
+    for n, w, sd, _m in rounds:
+        if n <= 12 and sd:
+            s0 = sd if w == 0 else ("atk" if sd == "def" else "def")
+            break
+    pistols = [None, None]
+    for n, w, _sd, _m in rounds:
+        if n == 1:
+            pistols[0] = w
+        elif n == 13:
+            pistols[1] = w
+    return {"rounds": rounds,
+            "sides_first_half": [s0, ("atk" if s0 == "def" else "def") if s0 else None],
+            "pistols": pistols,
+            "ot_rounds": len([r for r in rounds if r[0] > 24])}
+
+
 def _parse_games(html, teams):
-    """Split page into vm-stats-game slices, parse each."""
+    """Split page into vm-stats-game slices, parse each. Tries the 2026 div-grid
+    layout first, then the legacy table layout — cached pages keep parsing."""
     games = []
     spans = [m.start() for m in re.finditer(r'<div class="vm-stats-game[ "]', html)]
     spans.append(len(html))
@@ -486,45 +700,24 @@ def _parse_games(html, teams):
         scores = [int(x) for x in re.findall(r'class="score[^"]*"[^>]*>\s*(\d+)\s*<', head)[:2]]
         pick_m = re.search(r'picked\s+mod-(\d)', head)
         picked = (int(pick_m.group(1)) - 1) if pick_m else None
-        players = []
-        # two mod-overview tables: index 0 -> teams[0], 1 -> teams[1]
-        tpos = [m.start() for m in re.finditer(r"<table[^>]*mod-overview", chunk)]
-        tpos.append(len(chunk))
-        for ti in range(len(tpos) - 1):
-            tchunk = chunk[tpos[ti]:tpos[ti + 1]]
-            for _tr_open, row in blocks_with_class(tchunk, "tr", ""):
-                if "mod-player" not in row:
-                    continue
-                pm = re.search(r'href="/player/(\d+)/([^"]*)"(.*?)</a>', row, re.S)
-                if not pm:
-                    continue
-                pname_m = re.search(r'class="text-of"[^>]*>(.*?)</div>', pm.group(3), re.S)
-                ptag_m = re.search(r'ge-text-light[^>]*>(.*?)</div>', pm.group(3), re.S)
-                agent_cell = re.search(r'mod-agents(.*?)</td>', row, re.S)
-                def stat(cls):
-                    c = re.search(r'mod-vlr-%s(.*?)</td>' % cls, row, re.S)
-                    if not c:
-                        return None
-                    both = re.search(r'mod-both[^>]*>(.*?)</span>', c.group(1), re.S)
-                    return first_int(strip_tags(both.group(1)) if both else strip_tags(c.group(1)))
-                players.append({
-                    "player_id": pm.group(1),
-                    "name": strip_tags(pname_m.group(1)) if pname_m else pm.group(2),
-                    "team_tag": strip_tags(ptag_m.group(1)) if ptag_m else "",
-                    "team_index": min(ti, 1),
-                    "agent": agent_from_cell(agent_cell.group(1) if agent_cell else ""),
-                    "kills": stat("kills"),
-                    "deaths": stat("deaths"),
-                    "assists": stat("assists"),
-                })
-        games.append({
+        dur_m = re.search(r'map-duration[^>]*>\s*([\d:]+)', head)
+        players = _players_from_ovw(chunk) or _players_from_tables(chunk)
+        g = {
             "game_id": gid.group(1),
             "map": map_name,
             "picked": picked,
             "score": scores if len(scores) == 2 else None,
             "rounds": sum(scores) if len(scores) == 2 else None,
+            "duration": dur_m.group(1) if dur_m else None,
             "players": [p for p in players if p["kills"] is not None],
-        })
+        }
+        rd = _parse_rounds(chunk)
+        if rd:
+            g["rounds_detail"] = rd["rounds"]
+            g["sides_first_half"] = rd["sides_first_half"]
+            g["pistols"] = rd["pistols"]
+            g["ot_rounds"] = rd["ot_rounds"]
+        games.append(g)
     return games
 
 def team_kills_of(game, idx):
@@ -699,6 +892,33 @@ def search_players(q):
     html, _ = cached_fetch(url, "search")
     return parse_player_search(html)
 
+def get_match_model(match_id, locked_maps=None, want_matches=12):
+    """Fetch both teams' round-level data and price every match/map market."""
+    md = get_match(match_id, with_rosters=False)
+    teams = md.get("teams") or []
+    if len(teams) < 2:
+        raise RuntimeError("match %s has no two teams yet (TBD?)" % match_id)
+    bo = 3
+    if md.get("bo"):
+        b = "".join(c for c in md["bo"] if c.isdigit())
+        bo = int(b) if b in ("1", "3", "5") else 3
+    trA = get_team_rounds(teams[0]["id"], teams[0].get("slug") or "x", want_matches)
+    trB = get_team_rounds(teams[1]["id"], teams[1].get("slug") or "x", want_matches)
+    profA, profB = MK.build_profile(trA), MK.build_profile(trB)
+    model = MK.price_match(profA, profB, best_of=bo, locked_maps=locked_maps,
+                           veto_steps=md.get("veto"),
+                           seed=int(match_id) if str(match_id).isdigit() else 1)
+    model["match_id"] = str(match_id)
+    model["match"] = {"team1": teams[0]["name"], "team2": teams[1]["name"],
+                      "event": md.get("event"), "ts": md.get("ts"), "bo": md.get("bo"),
+                      "veto_note": md.get("veto_note")}
+    model["team_rounds_meta"] = [
+        {"matches_scanned": trA.get("matches_scanned"), "maps": len(trA.get("maps") or []),
+         "misses": len(trA.get("misses") or [])},
+        {"matches_scanned": trB.get("matches_scanned"), "maps": len(trB.get("maps") or []),
+         "misses": len(trB.get("misses") or [])}]
+    return model
+
 def get_player_log(player_id, slug="x", want_maps=24, max_matches=16, progress=None):
     """The core: real per-map rows for one player, newest first."""
     hist, pages = [], 0
@@ -749,6 +969,12 @@ def get_player_log(player_id, slug="x", want_maps=24, max_matches=16, progress=N
                     "kills": me["kills"],
                     "deaths": me.get("deaths"),
                     "assists": me.get("assists"),
+                    "fk": me.get("fk"),
+                    "fd": me.get("fd"),
+                    "adr": me.get("adr"),
+                    "rating": me.get("rating"),
+                    "kills_atk": me.get("kills_atk"),
+                    "kills_def": me.get("kills_def"),
                     "rounds": g.get("rounds"),
                     "won": won,
                     "team_kills": team_kills_of(g, my_i) if my_i in (0, 1) else None,
@@ -771,6 +997,99 @@ def get_player_log(player_id, slug="x", want_maps=24, max_matches=16, progress=N
     return {"player_id": str(player_id), "player": name_seen or slug, "team": team,
             "rows": rows, "matches_scanned": len(hist), "misses": misses,
             "src": "vlr.gg match pages (real box scores)",
+            "fetched_at": int(time.time() * 1000)}
+
+# ----------------------------------------------------------------------------
+# Team round-level data (v8) — the input for match/map market models
+# ----------------------------------------------------------------------------
+def get_team_history(team_id, slug="x", max_matches=16):
+    """Recent matches for a team (same m-item markup as player history)."""
+    url = "%s/team/matches/%s/%s/" % (BASE, team_id, slug or "x")
+    html, _ = cached_fetch(url, "history")
+    return parse_player_history(html)[:max_matches]
+
+def get_team_rounds(team_id, slug="x", want_matches=12):
+    """Round-level profile: for each recent finished map — attack/defense round
+    counts, pistols, OT, opponent, veto steps. Every number traces to a vlr.gg
+    box score. This is the data the map/match models run on."""
+    hist = get_team_history(team_id, slug, max_matches=want_matches + 4)
+    maps_out, veto_rows, misses = [], [], []
+    name_seen = None
+    lock = threading.Lock()
+
+    def work(h):
+        nonlocal name_seen
+        try:
+            md, _cached = get_match_cached_long(h["match_id"])
+        except Exception as e:
+            with lock:
+                misses.append({"match_id": h["match_id"], "err": str(e)})
+            return
+        tms = md.get("teams") or []
+        my_i = next((i for i, t in enumerate(tms) if str(t.get("id")) == str(team_id)), None)
+        if my_i is None:
+            return                      # e.g. upcoming match in the list
+        with lock:
+            if name_seen is None and my_i < len(tms):
+                name_seen = tms[my_i].get("name")
+            if md.get("veto"):
+                for st in md["veto"]:
+                    veto_rows.append({"match_id": md["id"], "ts": md.get("ts"),
+                                      "mine": st.get("team_index") == my_i,
+                                      "action": st["action"], "map": st["map"]})
+        for g in md.get("maps") or []:
+            sc = g.get("score") or [None, None]
+            if None in sc:
+                continue
+            entry = {
+                "match_id": md["id"], "ts": md.get("ts"),
+                "event": md.get("event") or "", "map": g.get("map") or "",
+                "opponent": (tms[1 - my_i].get("name") if len(tms) > 1 else ""),
+                "won": sc[my_i] > sc[1 - my_i],
+                "score_for": sc[my_i], "score_against": sc[1 - my_i],
+                "picked_by_me": (g.get("picked") == my_i) if g.get("picked") is not None else None,
+                "ot_rounds": g.get("ot_rounds") or 0,
+            }
+            det = g.get("rounds_detail")
+            if det:
+                aw = an = dw = dn = 0
+                for n, w, sd, _meth in det:
+                    if n > 24:
+                        continue        # OT rounds excluded from side rates
+                    if sd is None:
+                        continue
+                    # winner w sat on side sd; the loser sat on the other side
+                    my_side = sd if w == my_i else ("atk" if sd == "def" else "def")
+                    if my_side == "atk":
+                        an += 1
+                        aw += 1 if w == my_i else 0
+                    else:
+                        dn += 1
+                        dw += 1 if w == my_i else 0
+                entry.update({"atk_w": aw, "atk_n": an, "def_w": dw, "def_n": dn})
+                pis = g.get("pistols") or [None, None]
+                entry["pistols_won"] = sum(1 for p in pis if p == my_i)
+                entry["pistols_n"] = sum(1 for p in pis if p is not None)
+            with lock:
+                maps_out.append(entry)
+
+    with cf.ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
+        list(ex.map(work, hist))
+
+    maps_out.sort(key=lambda r: (r["ts"] or 0), reverse=True)
+    # veto tendencies: how often this team picks / bans each map (their own steps)
+    picks, bans = {}, {}
+    for v in veto_rows:
+        if not v["mine"]:
+            continue
+        d = picks if v["action"] == "pick" else (bans if v["action"] == "ban" else None)
+        if d is not None:
+            d[v["map"]] = d.get(v["map"], 0) + 1
+    return {"team_id": str(team_id), "name": name_seen or slug,
+            "maps": maps_out, "veto": {"picks": picks, "bans": bans,
+                                       "steps_seen": len(veto_rows)},
+            "matches_scanned": len(hist), "misses": misses,
+            "src": "vlr.gg match pages (round strips)",
             "fetched_at": int(time.time() * 1000)}
 
 # ----------------------------------------------------------------------------
@@ -1137,7 +1456,7 @@ def ocr_parse_board(image_bytes):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "VALEV/7.28"
+    server_version = "VALEV/8.0"
 
     def log_message(self, fmt, *args):
         sys.stdout.write("  [%s] %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
@@ -1254,6 +1573,53 @@ document.getElementById("f").onsubmit=function(ev){
                     self.end_headers()
                     self.wfile.write(body)
                 return
+            if path == "/api/odds/paste":
+                mid = str(payload.get("match_id") or "").strip()
+                text = payload.get("text") or ""
+                if not mid or not text.strip():
+                    return self._err("need match_id and text", 400)
+                try:
+                    md = get_match(mid, with_rosters=False)
+                    tnames = [t["name"] for t in (md.get("teams") or [])]
+                except Exception:
+                    tnames = payload.get("teams") or []
+                parsed = OD.parse_match_odds_text(text, tnames,
+                                                  book=str(payload.get("book") or "paste"))
+                stored = AUTOPILOT.store.put(mid, parsed["rows"], str(payload.get("book") or "paste"))
+                return self._send(200, {"parsed": parsed, "stored": stored,
+                                        "teams": tnames})
+            if path == "/api/odds/manual":
+                mid = str(payload.get("match_id") or "").strip()
+                rows = payload.get("rows") or []
+                if not mid or not isinstance(rows, list):
+                    return self._err("need match_id and rows[]", 400)
+                clean = []
+                for r in rows:
+                    try:
+                        clean.append({"market": str(r.get("market") or "moneyline"),
+                                      "scope": str(r.get("scope") or "match"),
+                                      "sel": str(r.get("sel") or "A"),
+                                      "sel_name": str(r.get("sel_name") or ""),
+                                      "line": (float(r["line"]) if r.get("line") is not None else None),
+                                      "odds": float(r["odds"]),
+                                      "book": str(r.get("book") or "manual")})
+                    except Exception:
+                        continue
+                stored = AUTOPILOT.store.put(mid, clean, str(payload.get("book") or "manual"))
+                return self._send(200, {"stored": stored})
+            if path == "/api/autopilot/config":
+                cfg = AUTOPILOT.save_cfg(payload if isinstance(payload, dict) else {})
+                return self._send(200, {"cfg": AUTOPILOT.public_cfg()})
+            if path == "/api/autopilot/scan":
+                ids = payload.get("match_ids") if isinstance(payload, dict) else None
+                def run():
+                    AUTOPILOT.scan(ids)
+                threading.Thread(target=run, daemon=True).start()
+                return self._send(200, {"started": True})
+            if path == "/api/notify/test":
+                res = NT.send_all((AUTOPILOT.cfg or {}).get("notify"),
+                                  "VALEV test — alerts are wired up.")
+                return self._send(200, {"result": res or {"none": "no channel configured"}})
             if path == "/api/ocr":
                 if not _OCR_OK:
                     if sys.platform.startswith("linux"):
@@ -1336,7 +1702,11 @@ document.getElementById("f").onsubmit=function(ev){
                 except Exception as e:
                     net = {"ok": False, "detail": str(e)}
                 return self._send(200, {
-                    "engine": "VALEV v7 local", "python": sys.version.split()[0],
+                    "engine": "VALEV v8 local", "python": sys.version.split()[0],
+                    "autopilot": {"enabled": bool(AUTOPILOT.cfg.get("enabled")),
+                                  "busy": AUTOPILOT.busy,
+                                  "scanned_at": AUTOPILOT.state.get("scanned_at"),
+                                  "queue": len(AUTOPILOT.state.get("queue") or [])},
                     "auth_enabled": bool(PASSWORD),
                     "ocr_available": _OCR_OK,
                     "ocr_version": _OCR_VER,
@@ -1363,6 +1733,29 @@ document.getElementById("f").onsubmit=function(ev){
                 if not q.get("id"):
                     return self._err("missing ?id=", 400)
                 return self._send(200, get_team(q["id"]))
+            if route == "/api/team/rounds":
+                if not q.get("id"):
+                    return self._err("missing ?id=", 400)
+                n = max(6, min(int(q.get("n", 12)), 25))
+                return self._send(200, get_team_rounds(q["id"], q.get("slug", "x"), n))
+            if route == "/api/match/model":
+                if not q.get("id"):
+                    return self._err("missing ?id=", 400)
+                locked = [m.strip().title() for m in (q.get("maps") or "").split(",") if m.strip()]
+                return self._send(200, get_match_model(
+                    q["id"], locked_maps=locked or None,
+                    want_matches=max(6, min(int(q.get("n", 12)), 25))))
+            if route == "/api/odds":
+                if not q.get("match"):
+                    return self._err("missing ?match=", 400)
+                return self._send(200, AUTOPILOT.store.get(q["match"]))
+            if route == "/api/autopilot":
+                return self._send(200, {
+                    "cfg": AUTOPILOT.public_cfg(),
+                    "state": AUTOPILOT.state,
+                    "busy": AUTOPILOT.busy,
+                    "last_error": AUTOPILOT.last_error,
+                })
             if route == "/api/player/search":
                 if not q.get("q"):
                     return self._err("missing ?q=", 400)
@@ -1409,6 +1802,16 @@ document.getElementById("f").onsubmit=function(ev){
         with open(p, "rb") as f:
             self._send(200, f.read(), ctypes.get(ext, "application/octet-stream"))
 
+# the background scanner: schedule -> prefetch -> models -> odds join -> alerts
+AUTOPILOT = AP.Autopilot({
+    "get_schedule": get_schedule,
+    "get_match": get_match,
+    "get_team_rounds": get_team_rounds,
+    "get_player_log": lambda pid, slug, n, m: get_player_log(pid, slug, want_maps=n, max_matches=m),
+    "http_get": http_get,
+    "cache_dir": CACHE_DIR,
+})
+
 def _lan_ip():
     try:
         sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1424,11 +1827,11 @@ def main():
     httpd = ThreadingHTTPServer(addr, Handler)
     url = "http://localhost:%d" % PORT
     print("")
-    print("  ██╗   ██╗ █████╗ ██╗     ███████╗██╗   ██╗   v7")
+    print("  ██╗   ██╗ █████╗ ██╗     ███████╗██╗   ██╗   v8")
     print("  ██║   ██║██╔══██╗██║     ██╔════╝██║   ██║")
-    print("  ╚██╗ ██╔╝███████║██║     █████╗  ╚██╗ ██╔╝   local data engine")
-    print("   ╚████╔╝ ██╔══██║██║     ██╔══╝   ╚████╔╝    real vlr.gg data · no AI in the data path")
-    print("    ╚═══╝  ╚═╝  ╚═╝╚══════╝╚══════╝   ╚═══╝")
+    print("  ╚██╗ ██╔╝███████║██║     █████╗  ╚██╗ ██╔╝   local data + market engine")
+    print("   ╚████╔╝ ██╔══██║██║     ██╔══╝   ╚████╔╝    real vlr.gg data · rounds · match markets")
+    print("    ╚═══╝  ╚═╝  ╚═╝╚══════╝╚══════╝   ╚═══╝    autopilot scanner · no AI in the data path")
     print("")
     print("  Running:  %s" % url)
     lan = _lan_ip()

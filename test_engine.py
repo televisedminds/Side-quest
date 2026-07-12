@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Offline tests for the v8 engine: 2026 vlr layout, round strips, veto,
+market models (DP invariants), odds paste parser, EV join, prop port."""
+import server as S
+import engine_markets as MK
+import engine_odds as OD
+
+def check(name, cond, detail=""):
+    print(("  PASS  " if cond else "  FAIL  ") + name + ("" if cond else "  -> " + str(detail)))
+    return bool(cond)
+
+ok = True
+
+# ── 1. the 2026 div-grid stats layout (ovw-table) ───────────────────────────
+FIX_OVW_GAME = """
+<div class="match-header-note"> NRG ban Split; BBL ban Fracture; NRG pick Haven; BBL pick Breeze; NRG ban Sunset; BBL ban Ascent; Lotus remains </div>
+<a class="match-header-link wf-link-hover mod-1" href="/team/397/bbl-esports">
+  <div class="match-header-link-name mod-1"><div class="wf-title-med"> BBL Esports </div></div></a>
+<a class="match-header-link wf-link-hover mod-2" href="/team/1034/nrg">
+  <div class="match-header-link-name mod-2"><div class="wf-title-med"> NRG </div></div></a>
+<div class="match-header-vs-note">final</div>
+<div class="match-header-vs-note">Bo3</div>
+<div class="vm-stats-game mod-active" data-game-id="all">(combined)</div>
+<div class="vm-stats-game " data-game-id="275982">
+ <div class="vm-stats-game-header">
+  <div class="team"><div class="score mod-win">13</div></div>
+  <div class="map"><div><span style="position: relative;"> Haven <span class="picked mod-2"></span></span></div><div class="map-duration">36:49</div></div>
+  <div class="team mod-right"><div class="score">4</div></div>
+ </div>
+ <div style="text-align:center"><div class="vlr-rounds">
+  <div class="vlr-rounds-row">
+   <div class="vlr-rounds-row-col"><div class="team">BBL</div><div class="team">NRG</div></div>
+   <div class="vlr-rounds-row-col" title="1-0"><div class="rnd-num">1</div><div class="rnd-sq mod-win mod-ct"><img src="/img/vlr/game/round/elim.webp"></div><div class="rnd-sq "></div></div>
+   <div class="vlr-rounds-row-col" title="2-0"><div class="rnd-num">2</div><div class="rnd-sq mod-win mod-ct"><img src="/img/vlr/game/round/defuse.webp"></div><div class="rnd-sq "></div></div>
+   <div class="vlr-rounds-row-col" title="2-1"><div class="rnd-num">3</div><div class="rnd-sq "></div><div class="rnd-sq mod-win mod-t"><img src="/img/vlr/game/round/boom.webp"></div></div>
+   <div class="vlr-rounds-row-col mod-spacing"></div>
+   <div class="vlr-rounds-row-col" title="3-1"><div class="rnd-num">13</div><div class="rnd-sq mod-win mod-t"><img src="/img/vlr/game/round/elim.webp"></div><div class="rnd-sq "></div></div>
+   <div class="vlr-rounds-row-col" title=""><div class="rnd-num">14</div><div class="rnd-sq "></div><div class="rnd-sq "></div></div>
+  </div>
+ </div></div>
+ <div class="ovw-table">
+  <div class="ovw-row mod-head"><div class="ovw-th ovw-sort" data-col="rating2">R</div></div>
+  <div class="ovw-row">
+   <div class="ovw-cell mod-player"><div class="ovw-player">
+    <a href="/player/31305/lar0k"><div class="ovw-player-name text-of">Lar0k</div><div class="ovw-player-tag ge-text-light">BBL</div></a></div>
+    <div class="ovw-agents"><span class="stats-sq mod-agent small"><img src="/img/vlr/game/agents/phoenix.png" alt="phoenix" title="Phoenix"></span></div></div>
+   <div class="ovw-cell" data-col="rating2"><span class="stats-sq"><span class="side mod-both">1.74</span><span class="side mod-t">1.85</span><span class="side mod-ct">1.69</span></span></div>
+   <div class="ovw-cell" data-col="acs"><span class="stats-sq"><span class="side mod-both">312</span></span></div>
+   <div class="ovw-cell mod-kda"><span class="stats-sq mod-kda"><span class="ovw-kda-stat" data-col="kills"><span class="side mod-both">19</span><span class="side mod-t">5</span><span class="side mod-ct">14</span></span><span class="num-space">/</span><span class="ovw-kda-stat" data-col="deaths"><span class="side mod-both">9</span><span class="side mod-t">2</span><span class="side mod-ct">7</span></span><span class="num-space">/</span><span class="ovw-kda-stat" data-col="assists"><span class="side mod-both">5</span><span class="side mod-t">3</span><span class="side mod-ct">2</span></span></span></div>
+   <div class="ovw-cell" data-col="kd-diff"><span class="stats-sq"><span class="side mod-both mod-positive">+10</span></span></div>
+   <div class="ovw-cell" data-col="kast"><span class="stats-sq"><span class="side mod-both">88%</span></span></div>
+   <div class="ovw-cell" data-col="adr"><span class="stats-sq"><span class="side mod-both">223</span></span></div>
+   <div class="ovw-cell" data-col="hsp"><span class="stats-sq"><span class="side mod-both">47%</span></span></div>
+   <div class="ovw-cell" data-col="fb"><span class="stats-sq"><span class="side mod-both">2</span></span></div>
+   <div class="ovw-cell" data-col="fd"><span class="stats-sq"><span class="side mod-both">1</span></span></div>
+  </div>
+ </div>
+ <div class="ovw-table">
+  <div class="ovw-row mod-head"><div class="ovw-th" data-col="rating2">R</div></div>
+  <div class="ovw-row">
+   <div class="ovw-cell mod-player"><div class="ovw-player">
+    <a href="/player/29873/somebody"><div class="ovw-player-name text-of">somebody</div><div class="ovw-player-tag ge-text-light">NRG</div></a></div>
+    <div class="ovw-agents"><span class="stats-sq mod-agent small"><img src="/img/vlr/game/agents/cypher.png" alt="cypher" title="Cypher"></span></div></div>
+   <div class="ovw-cell" data-col="rating2"><span class="stats-sq"><span class="side mod-both">0.92</span></span></div>
+   <div class="ovw-cell mod-kda"><span class="stats-sq mod-kda"><span class="ovw-kda-stat" data-col="kills"><span class="side mod-both">11</span></span><span class="num-space">/</span><span class="ovw-kda-stat" data-col="deaths"><span class="side mod-both">14</span></span><span class="num-space">/</span><span class="ovw-kda-stat" data-col="assists"><span class="side mod-both">3</span></span></span></div>
+   <div class="ovw-cell" data-col="fb"><span class="stats-sq"><span class="side mod-both">1</span></span></div>
+   <div class="ovw-cell" data-col="fd"><span class="stats-sq"><span class="side mod-both">3</span></span></div>
+  </div>
+ </div>
+</div>
+"""
+md = S.parse_match_page(FIX_OVW_GAME, "708425")
+ok &= check("ovw: teams parsed", [t["name"] for t in md["teams"]] == ["BBL Esports", "NRG"], md["teams"])
+ok &= check("ovw: veto parsed to steps", md.get("veto") and len(md["veto"]) == 7
+            and md["veto"][2] == {"team": "NRG", "team_index": 1, "action": "pick", "map": "Haven"}
+            and md["veto"][6]["action"] == "remains" and md["veto"][6]["map"] == "Lotus", md.get("veto"))
+g = md["maps"][0]
+ok &= check("ovw: map/score/duration", g["map"] == "Haven" and g["score"] == [13, 4]
+            and g["duration"] == "36:49" and g["picked"] == 1, g)
+p0 = g["players"][0]
+ok &= check("ovw: K/D/A parsed from div grid", p0["kills"] == 19 and p0["deaths"] == 9
+            and p0["assists"] == 5 and p0["name"] == "Lar0k" and p0["team_index"] == 0, p0)
+ok &= check("ovw: extended stats", p0["rating"] == 1.74 and p0["acs"] == 312 and p0["adr"] == 223
+            and p0["kast"] == 88 and p0["hsp"] == 47 and p0["fk"] == 2 and p0["fd"] == 1, p0)
+ok &= check("ovw: per-side kills", p0["kills_atk"] == 5 and p0["kills_def"] == 14, p0)
+ok &= check("ovw: agent from title", p0["agent"] == "Phoenix", p0["agent"])
+p1 = next(p for p in g["players"] if p["team_index"] == 1)
+ok &= check("ovw: second table -> team 1", p1["name"] == "somebody" and p1["kills"] == 11, p1)
+
+# ── 2. round strip ───────────────────────────────────────────────────────────
+ok &= check("rounds: parsed & filler skipped", g.get("rounds_detail") == [
+    [1, 0, "def", "elim"], [2, 0, "def", "defuse"], [3, 1, "atk", "boom"], [13, 0, "atk", "elim"]],
+    g.get("rounds_detail"))
+ok &= check("rounds: H1 sides inferred (winner CT on R1 -> team0 def)",
+            g.get("sides_first_half") == ["def", "atk"], g.get("sides_first_half"))
+ok &= check("rounds: pistols = R1/R13 winners", g.get("pistols") == [0, 0], g.get("pistols"))
+ok &= check("rounds: no OT", g.get("ot_rounds") == 0, g.get("ot_rounds"))
+
+# ── 3. legacy layout still parses (regression) ──────────────────────────────
+LEGACY = """
+<div class="vm-stats-game" data-game-id="90001">
+ <div class="map"><div><span> Ascent </span></div></div>
+ <div class="score">13</div><div class="score">9</div>
+ <table class="wf-table-inset mod-overview"><tbody><tr>
+  <td class="mod-player"><div><a href="/player/1/x"><div class="text-of">oldguy</div><div class="ge-text-light">T1</div></a></div></td>
+  <td class="mod-agents"><div><span><img src="/img/vlr/game/agents/jett.png"></span></div></td>
+  <td class="mod-stat mod-vlr-kills"><span class="stats-sq"><span class="side mod-both">21</span></span></td>
+  <td class="mod-stat mod-vlr-deaths"><span class="stats-sq"><span class="side mod-both">/ 12 /</span></span></td>
+  <td class="mod-stat mod-vlr-assists"><span class="stats-sq"><span class="side mod-both">6</span></span></td>
+ </tr></tbody></table>
+</div>"""
+gl = S._parse_games(LEGACY, [])[0]
+ok &= check("legacy: table layout still parses", gl["players"] and gl["players"][0]["kills"] == 21
+            and gl["players"][0]["agent"] == "Jett", gl["players"])
+
+# ── 4. map DP invariants ─────────────────────────────────────────────────────
+r = MK.map_dp(0.5, 0.5)
+ok &= check("dp: symmetric = 50/50", abs(r["p_win"] - 0.5) < 1e-9, r["p_win"])
+ok &= check("dp: rounds pmf sums to 1", abs(sum(r["rounds_pmf"].values()) - 1) < 1e-9)
+ok &= check("dp: margin pmf sums to 1", abs(sum(r["margin_pmf"].values()) - 1) < 1e-9)
+ok &= check("dp: even game ~22.4 exp rounds", 21.5 < r["exp_rounds"] < 23.5, r["exp_rounds"])
+a = MK.map_dp(0.6, 0.55)
+b = MK.map_dp(0.4, 0.45)          # the opponent's view of the same game
+ok &= check("dp: mirror symmetry", abs(a["p_win"] + b["p_win"] - 1) < 1e-9, (a["p_win"], b["p_win"]))
+ok &= check("dp: min winning margin is 1 or OT 2",
+            all(abs(k) >= 1 for k in a["margin_pmf"]), sorted(a["margin_pmf"])[:3])
+ok &= check("dp: regulation totals within 13..24, OT even beyond",
+            all(13 <= k <= 24 or (k > 24 and k % 2 == 0) for k in a["rounds_pmf"]),
+            sorted(a["rounds_pmf"]))
+
+# ── 5. series DP ─────────────────────────────────────────────────────────────
+s = MK.series_probs([0.5, 0.5, 0.5], 3)
+ok &= check("series: bo3 symmetric", abs(s["p_match"] - 0.5) < 1e-9 and abs(sum(s["cs"].values()) - 1) < 1e-9)
+ok &= check("series: bo3 2-0 = 25%", abs(s["cs"]["2-0"] - 0.25) < 1e-9, s["cs"])
+s5 = MK.series_probs([0.5] * 5, 5)
+ok &= check("series: bo5 maps pmf 25/37.5/37.5",
+            abs(s5["maps_pmf"][3] - 0.25) < 1e-9 and abs(s5["maps_pmf"][4] - 0.375) < 1e-9, s5["maps_pmf"])
+
+# ── 6. profiles -> round probs (stronger team gets > 50%) ────────────────────
+def mk_maps(team_good, n=14):
+    rows = []
+    for i in range(n):
+        won = (i % 4 != 3) if team_good else (i % 4 == 3)   # 75% vs 25%
+        sf, sa = (13, 7) if won else (7, 13)
+        rows.append({"ts": 1783800000000 - i * 86400e3, "event": "VCT 2026", "map": "Ascent" if i % 2 else "Haven",
+                     "opponent": "opp%d" % i, "won": won, "score_for": sf, "score_against": sa,
+                     "picked_by_me": None, "ot_rounds": 0,
+                     "atk_w": 7 if won else 3, "atk_n": 10, "def_w": 6 if won else 4, "def_n": 10,
+                     "pistols_won": 1, "pistols_n": 2})
+    return {"team_id": "1", "name": "Good" if team_good else "Bad", "maps": rows, "veto": {"picks": {"Haven": 4}, "bans": {"Split": 5}}}
+profG = MK.build_profile(mk_maps(True), now_ms=1783800000000)
+profB = MK.build_profile(mk_maps(False), now_ms=1783800000000)
+rp = MK.map_round_probs(profG, profB, "Haven")
+ok &= check("model: better team wins rounds > 50%", rp["p_att"] > 0.55 and rp["p_def"] > 0.55, rp)
+board = MK.price_match(profG, profB, best_of=3, now_ms=1783800000000)
+ok &= check("model: better team favored on every map",
+            all(v["p_win"] > 0.6 for v in board["per_map"].values()),
+            {k: round(v["p_win"], 2) for k, v in board["per_map"].items()})
+ok &= check("model: series > map (bo3 compounds the edge)",
+            board["series"]["p_match"] > max(v["p_win"] for v in board["per_map"].values()) - 0.05,
+            board["series"]["p_match"])
+ok &= check("model: cs sums to 1", abs(sum(board["series"]["cs"].values()) - 1) < 1e-6)
+ok &= check("model: handicap consistency A-1.5 = P(2-0)",
+            abs(board["series"]["handicap"]["A:-1.5"] - board["series"]["cs"]["2-0"]) < 1e-9)
+ok &= check("model: total maps o2.5 = 1 - P(2 maps)",
+            abs(board["series"]["total_maps"]["o2.5"] - (1 - board["series"]["maps_pmf"]["2"])) < 1e-9)
+
+# locked veto path
+board2 = MK.price_match(profG, profB, best_of=3, locked_maps=["Haven", "Ascent", "Split"],
+                        now_ms=1783800000000)
+ok &= check("model: locked maps honored", board2["maps_order"] == ["Haven", "Ascent", "Split"]
+            and board2["veto_pred"] is None, board2["maps_order"])
+
+# ── 7. odds paste parser ─────────────────────────────────────────────────────
+teams = ["BBL Esports", "NRG"]
+parsed = OD.parse_match_odds_text("""
+Match Winner
+BBL Esports 1.87
+NRG 1.93
+Maps Handicap
+BBL Esports -1.5 3.20
+NRG +1.5 1.33
+Total Maps
+Over 2.5 2.05
+Under 2.5 1.75
+Map 2 Handicap
+BBL -2.5 1.85
+NRG +2.5 1.88
+Map 1 Total Rounds
+Over 21.5 1.90
+Under 21.5 1.83
+Correct Score
+2-0 2.80 2-1 3.90 0-2 4.60 1-2 5.20
+Total Kills — keiko
+14.5 Over 1.84 Under 1.81
+""", teams)
+rows = parsed["rows"]
+def find(mkt, sel, scope="match", line=None):
+    return next((r for r in rows if r["market"] == mkt and r["sel"] == sel
+                 and r["scope"] == scope and (line is None or r["line"] == line)), None)
+ok &= check("paste: moneyline both sides", find("moneyline", "A") and find("moneyline", "A")["odds"] == 1.87
+            and find("moneyline", "B")["odds"] == 1.93, rows)
+ok &= check("paste: maps handicap ±1.5", find("map_handicap", "A", "match", -1.5)
+            and find("map_handicap", "B", "match", 1.5), rows)
+ok &= check("paste: total maps", find("total_maps", "over", "match", 2.5)["odds"] == 2.05, rows)
+ok &= check("paste: map-scoped handicap becomes ROUND handicap",
+            find("round_handicap", "A", "map2", -2.5) and find("round_handicap", "B", "map2", 2.5), rows)
+ok &= check("paste: round totals scoped map1", find("round_total", "over", "map1", 21.5), rows)
+ok &= check("paste: correct score one-liner", len([r for r in rows if r["market"] == "correct_score"]) == 4, rows)
+ok &= check("paste: player-prop section ignored (no 14.5 leak)",
+            not any(r.get("line") == 14.5 for r in rows), rows)
+ok &= check("paste: vig report pairs", any(v["market"] == "total_maps" and v["flag"] == "ok"
+                                           for v in parsed["vig"]), parsed["vig"])
+
+# team names with digits must not be eaten as odds
+parsed2 = OD.parse_match_odds_text("Winner\n100 Thieves 2.05\nG2 Esports 1.75", ["100 Thieves", "G2 Esports"])
+ok &= check("paste: numeric team names survive", len(parsed2["rows"]) == 2
+            and parsed2["rows"][0]["odds"] == 2.05, parsed2["rows"])
+
+# ── 8. EV join (market_model_p) ──────────────────────────────────────────────
+model = board2  # locked: Haven, Ascent, Split
+model["teams"] = ["Good", "Bad"]
+pm = model["per_map"]["Haven"]
+got = OD.market_model_p(model, {"market": "moneyline", "scope": "match", "sel": "A", "line": None})
+ok &= check("join: moneyline A", got and abs(got[0] - model["series"]["p_match"]) < 1e-9, got)
+got = OD.market_model_p(model, {"market": "map_winner", "scope": "map1", "sel": "B", "line": None})
+ok &= check("join: map1 winner B = 1-pA", got and abs(got[0] - (1 - pm["p_win"])) < 1e-9, got)
+got = OD.market_model_p(model, {"market": "round_total", "scope": "map1", "sel": "under", "line": 21.5})
+po = float(pm["round_totals"]["21.5"])
+ok &= check("join: round total under = 1 - over", got and abs(got[0] - (1 - po)) < 1e-9, got)
+gA = OD.market_model_p(model, {"market": "round_handicap", "scope": "map1", "sel": "A", "line": -2.5})
+gB = OD.market_model_p(model, {"market": "round_handicap", "scope": "map1", "sel": "B", "line": 2.5})
+ok &= check("join: round handicap two sides sum to 1 (no push possible on x.5)",
+            gA and gB and abs(gA[0] + gB[0] - 1) < 1e-6, (gA, gB))
+got = OD.market_model_p(model, {"market": "total_maps", "scope": "match", "sel": "over", "line": 2.5})
+ok &= check("join: total maps over 2.5", got and abs(got[0] - model["series"]["total_maps"]["o2.5"]) < 1e-9, got)
+got = OD.market_model_p(model, {"market": "correct_score", "scope": "match", "sel": "2-1", "line": None})
+ok &= check("join: correct score", got and abs(got[0] - model["series"]["cs"]["2-1"]) < 1e-9, got)
+got = OD.market_model_p(model, {"market": "overtime", "scope": "map1", "sel": "yes", "line": None})
+ok &= check("join: OT yes", got and abs(got[0] - pm["p_ot"]) < 1e-9, got)
+
+# ── 9. player-prop Python port matches the JS engine's shape ────────────────
+rows_p = [{"ts": 1783800000000 - i * 86400e3, "map": "Ascent" if i % 2 else "Haven",
+           "agent": "Jett", "kills": 20 - i % 5, "rounds": 22} for i in range(20)]
+pp = MK.prop_p(rows_p, None, None, 17.5, "kills")
+ok &= check("prop: sane p and conf", pp and 0 < pp["p"] < 1 and pp["conf"] in
+            ("HIGH", "MEDIUM", "LOW", "VERY LOW") and pp["agent_use"] == "Jett", pp)
+lo = MK.wilson_lo(0.7, 10)
+ok &= check("prop: wilson lower bound < point estimate", lo is not None and lo < 0.7, lo)
+ok &= check("prop: EV math", abs(MK.calc_ev(0.6, 2.0) - 0.2) < 1e-9)
+
+print("\n" + ("ALL ENGINE TESTS PASSED" if ok else "SOME TESTS FAILED"))
+import sys
+sys.exit(0 if ok else 1)
