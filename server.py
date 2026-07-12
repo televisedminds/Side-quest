@@ -1520,7 +1520,7 @@ def ocr_parse_board(image_bytes):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "VALEV/8.0"
+    server_version = "VALEV/8.1"
 
     def log_message(self, fmt, *args):
         sys.stdout.write("  [%s] %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
@@ -1766,7 +1766,7 @@ document.getElementById("f").onsubmit=function(ev){
                 except Exception as e:
                     net = {"ok": False, "detail": str(e)}
                 return self._send(200, {
-                    "engine": "VALEV v8 local", "python": sys.version.split()[0],
+                    "engine": "VALEV v8.1 local", "python": sys.version.split()[0],
                     "autopilot": {"enabled": bool(AUTOPILOT.cfg.get("enabled")),
                                   "busy": AUTOPILOT.busy,
                                   "scanned_at": AUTOPILOT.state.get("scanned_at"),

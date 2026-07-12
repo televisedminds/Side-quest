@@ -1,16 +1,24 @@
 # WORKFLOW — the daily routine of a disciplined EV bettor
 
-The engine automates finding, data, analysis, ranking and sizing.
-You do three things: **feed odds, verify receipts, click place on your book.**
+The engine automates finding, data, **odds**, analysis, ranking and sizing.
+You do two things: **glance at the receipts, then place the bet on your book.**
 
-## The 10-minute daily loop
+## The fastest loop (phone, hands-free)
 
-**Morning (2 min):**
-1. Open VALEV → **AUTO tab**. The overnight scans have already prefetched
-   and priced everything inside your window.
-2. Skim the **EV+ queue**. Anything there already passed the gates
-   (EV ≥ your minimum, MEDIUM/HIGH trust). If it's empty — good, that's
-   normal. No bet is a result.
+If you set up Telegram/Discord alerts (SETUP.md §4): your phone buzzes with a
+signal — *"100 Thieves ML @2.19, model 52%→48%, EV +4.9%, HIGH"* — you open
+VALEV, tap the match to eyeball the receipts, and place it at your book. Two
+minutes, done. The odds were fetched for you; you never copied anything.
+
+## The 5-minute desk loop
+
+**Any time (2 min):**
+1. Open VALEV → **AUTO tab**. Confirm the top banner says **"Pinnacle ✓ live"**.
+   The overnight scans already priced everything and pulled the odds.
+2. Read the **EV+ QUEUE**. Every row already passed the gates (EV ≥ your
+   minimum, MEDIUM/HIGH trust, tempered toward the sharp price, longshots
+   removed). Columns show model→used %, the sharp fair %, EV, and your stake.
+   Empty queue = no edge right now. That's the normal, correct result most days.
 
 **When a match you care about is 1–3 hours out (5 min):**
 3. Open the match from SCHEDULE (or "open" from the queue).
@@ -44,12 +52,20 @@ You do three things: **feed odds, verify receipts, click place on your book.**
 
 | Signal | Meaning | Your move |
 |---|---|---|
-| EV+ row, HIGH/MEDIUM trust | model % beats implied % with real sample depth | bet ¼-Kelly if receipts check out |
-| THIN | edge < 3% | skip, or shop a better price |
-| SKIP | book's price beats the model | walk away — most lines end here |
+| EV+ row, HIGH/MEDIUM trust | tempered model % beats the price with real sample depth | bet ¼-Kelly if receipts check out |
+| model 52%→48% | the model said 52% but was regressed to 48% toward the sharp book | the 48% is what the EV uses — trust it |
+| sharp 44% | Pinnacle's own no-vig fair % for that side | your reference for "is this price good" |
+| "veto-weighted (45% Breeze)" | pre-veto: priced as a mixture over likely maps | fine now; re-check after the veto locks |
+| "model +29pp vs sharp — tempered" | you disagree hard with the sharpest book | usually a wrong input — verify before betting |
+| THIN / no queue row | edge < your min after tempering | skip. Most lines end here — that's +EV working |
 | LOW / VERY LOW trust | not enough data to trust the % | never bet it, whatever the EV says |
-| "predicted veto" tag | that map isn't locked yet | fine pre-veto; re-check after lock |
-| ⚠ vig < 100% | you (or OCR) misread a price | re-paste that section |
+| ⚠ vig < 100% (on a paste) | a price was misread | re-paste that section |
+
+**The `market trust` knob (AUTO tab) is your risk dial.** At 0.5 (default) you
+split the difference with Pinnacle. If your bets keep getting flagged "vs
+sharp," raise it toward 0.7–0.8 — you'll only bet where you *strongly* disagree,
+which is safer. Lower it only if you've proven (via CLV, below) that your model
+genuinely beats the market.
 
 ## Hard rules the tool enforces (don't fight them)
 

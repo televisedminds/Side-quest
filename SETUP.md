@@ -35,14 +35,26 @@ Windows Firewall asks.)
    parallel from both teams' round-by-round data.
 4. That's it. Everything else is reading the boards and typing/pasting odds.
 
-## 4. Turn on the autopilot (optional but recommended)
+## 4. Turn on the autopilot — this is the whole point
 
-**AUTO tab** → set autopilot **ON** → save settings.
+**AUTO tab** → set autopilot **ON** → **save settings**.
 
-From then on the engine re-scans the schedule every ~12 minutes, prefetches
-all data for matches starting in the next 30 hours, prices every market, and
-keeps an **EV+ queue**. You choose what it scans (EWC/VCT/Challengers/GC)
-and how strict it is (min EV, min trust).
+From then on the engine re-scans the schedule every ~12 minutes, pulls both
+teams' round data for matches starting in the next 30 hours, prices every
+market, and **automatically fetches live odds from Pinnacle and the books
+vlr.gg embeds** — then keeps a ranked **EV+ QUEUE** for you. No copying odds.
+
+At the top of the AUTO tab you'll see **"Odds sources: Pinnacle ✓ live (N
+Valorant matchups)"** — that's the automatic feed working. The queue fills with
+real signals: pick, odds, model %, EV, trust, and stake. You just place them.
+
+You control how it behaves:
+- **tiers** — which events to scan (EWC / VCT / Challengers / GC).
+- **min EV / min trust** — how strict (default 3% + MEDIUM).
+- **market trust** — how much to respect the sharp book vs your model. 0.5 is
+  the balanced default; raise it toward 0.8 to only bet where you strongly
+  disagree with Pinnacle (safer), lower it to trust your model more.
+- **max odds** — skip longshots (default 4.5).
 
 **Phone pings (optional):**
 - **Telegram:** message @BotFather in Telegram → `/newbot` → copy the token
@@ -52,26 +64,30 @@ and how strict it is (min EV, min trust).
 - **Discord:** any server you own → channel settings → Integrations →
   Webhooks → New Webhook → copy the URL into AUTO settings.
 
-## 5. Getting odds in (the only manual step)
+## 5. Odds — automatic by default
 
-Books don't allow scraping, so odds arrive one of three ways:
+You mostly don't do anything here. The engine pulls odds itself:
 
-- **PASTE (default, ~10 seconds):** on the book's page for the match,
-  select all the text and copy (Ctrl+A, Ctrl+C — on iPhone use the
-  "Copy Odds Page" shortcut described in the ? help). Paste into the purple
-  box in the match view and hit **⚡ READ**. Player props AND match markets
-  (winner, handicaps, totals, correct score, round lines) are read from the
-  same paste, and every parsed number is shown back for you to verify.
-- **SCREENSHOTS (fallback):** drop screenshots of the odds board into the
-  same purple box (needs the one-time OCR install — see
-  OCR-SETUP-WINDOWS.txt).
-- **ODDS URL (fully automatic):** if you have any odds feed (a paid
-  aggregator subscription, or your own script), give AUTO settings a URL
-  returning JSON rows like
-  `[{"market":"moneyline","scope":"match","sel":"A","odds":1.87,"book":"pin"}]`
-  — placeholders `{team1} {team2} {id} {date}` are filled per match.
-  With this configured, the autopilot is completely hands-free and pings
-  you when it finds EV.
+- **Pinnacle (automatic):** the sharpest book's public odds feed. Covers every
+  Valorant match's main markets. This is what powers the signals.
+- **vlr-embedded books (automatic):** the sponsor moneylines vlr.gg prints on
+  match pages (Thunderpick, Rainbet…).
+
+Two optional add-ons if you want more:
+
+- **Your own odds URL (fully hands-free, for a specific book):** if you have any
+  odds feed — a paid aggregator subscription (OddsPapi, OpticOdds…) or your own
+  script — put its URL in AUTO settings. It should return JSON rows like
+  `[{"market":"moneyline","scope":"match","sel":"A","odds":1.87,"book":"ggbet"}]`
+  and may use `{team1} {team2} {id} {date}` placeholders. Merged in automatically.
+- **Paste (only if you want a specific book's exact price):** on the book's
+  page, Select All → Copy → paste into the purple box → **⚡ READ**. iPhone: the
+  "Copy Odds Page" shortcut in the `?` help. One paste feeds both the
+  player-prop board and the match-market board. Screenshots also work as a
+  fallback (needs the one-time OCR install in OCR-SETUP-WINDOWS.txt).
+
+Every automatic price is shown back with the model % next to it, and the EV is
+tempered toward the sharp price — so you always see what you're betting into.
 
 ## 6. Run it 24/7 on a $6 server (optional)
 

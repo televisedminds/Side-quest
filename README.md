@@ -1,14 +1,24 @@
-# VALEV v8 — Valorant EV betting engine (local)
+# VALEV v8.1 — Valorant EV betting engine (local)
 
 A program that runs on your own computer (or a $6 server), pulls **real match
-data from vlr.gg**, and prices **every market a book offers on a Valorant
-match** — then tells you which bets are +EV, how much to stake, and keeps the
-book on you (bet sheet, CLV, calibration). Zero AI in the data path: every
-number is parsed from real box scores and round strips, and every probability
-shows its receipts.
+data from vlr.gg** AND **live odds from Pinnacle + the books vlr.gg embeds**,
+prices **every market a book offers on a Valorant match**, and hands you a
+ranked list of +EV bets — with stake sizes — that you just go and place.
+Zero AI in the data path: every number is parsed from real box scores and
+round strips, and every probability shows its receipts.
 
-**New to this? Read [SETUP.md](SETUP.md) (5 minutes) then
-[WORKFLOW.md](WORKFLOW.md) (your daily routine).**
+**New to this? Read [SETUP.md](SETUP.md) (5 min), then [WORKFLOW.md](WORKFLOW.md)
+(your daily routine). Updating later? [UPDATING.md](UPDATING.md).**
+
+## The short version: it gives you signals
+
+Turn the **autopilot** on once. From then on, even with the browser closed,
+the engine scans the schedule, pulls both teams' round-by-round data, prices
+every market, **automatically fetches live odds from Pinnacle** (the sharpest
+book in the world) and the sportsbooks vlr.gg embeds, and keeps a ranked
+**EV+ queue** — optionally pinging your phone (Telegram/Discord) when it finds
+value. You open the queue, glance at the receipts, and place the bet on your
+book. No copying odds. No spreadsheets.
 
 ## What it prices now (v8)
 
@@ -54,34 +64,57 @@ history weighted by how good each map is for them.
 No regression on the player-prop engine: it still uses exact-line hit rates
 from real logs — the round model just feeds it a better pace read.
 
-## How automatic is it?
+## Where the odds come from (this is the part that makes it automatic)
 
-**Autopilot** (AUTO tab) runs on the engine, even with the browser closed:
+Sportsbook sites themselves (gg.bet, Thunderpick, Dexsport…) sit behind
+Cloudflare and Terms-of-Service that ban scraping, so VALEV doesn't hit them
+directly. Instead it uses two sources that give the **same signal** without the
+fragility, both fully automatic:
 
-1. every N minutes it pulls the schedule,
-2. prefetches logs + round data for matches inside your lookahead window,
-3. prices every market,
-4. joins whatever odds it has (your pastes, or an odds URL you configure),
-5. keeps a ranked **EV+ queue**, and pings **Telegram/Discord** on new finds.
+1. **Pinnacle** — the sharpest book in the world — via its **public odds API**
+   (the same read-only feed its own website uses; no account). One request
+   covers every Valorant match with the full market tree: match & map
+   moneylines, map handicaps, total maps, round handicaps, round totals, team
+   round totals. If your model beats *Pinnacle's* price, the soft books you
+   actually bet at (GG.BET, Thunderpick, Dexsport, Rivalry…) are almost always
+   beatable on the same side — and every signal prints the **minimum odds** that
+   keep it +EV, so you take it at whatever book you use.
+2. **The books vlr.gg embeds** — vlr shows live pre-match moneylines from
+   sponsor books (Thunderpick, Rainbet…) right on the match page we already
+   fetch. Free, no extra requests.
 
-The one honest gap is odds input, because sportsbooks sit behind logins,
-Cloudflare and Terms-of-Service that ban scraping (and books confiscate
-balances over it). Your options, most-automatic first:
+Optionally add a **third**: a `custom JSON URL` (AUTO tab) pointing at any odds
+feed you control — a paid aggregator subscription (OddsPapi, OpticOdds…) with a
+tiny relay, or your own scraper output. It's merged in alongside the others.
 
-- **Odds API** (fully hands-free): point `custom JSON URL` at any endpoint
-  that returns odds rows in the documented schema — e.g. a paid aggregator
-  subscription (OddsPapi, OpticOdds, …) with a tiny relay script, or your own
-  feed. The autopilot then runs scan→price→EV→alert with zero clicks.
-- **Paste** (~10 seconds/match, the default): on the book's match page,
-  Select All → Copy → paste into VALEV. One paste feeds **both** the player
-  prop board and the match-market board. iPhone: the "Copy Odds Page"
-  shortcut in ? help.
-- **Screenshots** (fallback): drop images of the odds board in; OCR reads
-  them (player props).
+And you can always **paste** a book's page on top (Select All → Copy → paste;
+iPhone uses the "Copy Odds Page" shortcut in `?` help) — one paste feeds both
+the player-prop board and the match-market board. But you rarely need to: the
+automatic sources cover the main markets already.
 
 **It never places bets.** Auto-betting violates every book's ToS (frozen
 balances), and the manual trigger is your discipline stop. Autopilot's job is
 that when you sit down, the answers — not the homework — are waiting.
+
+## Why the signals are trustworthy (accuracy)
+
+A model that confidently disagrees with the market loses money. VALEV is built
+to be honest instead:
+
+- **Round counts are calibrated to real data.** The pure math model slightly
+  over-predicts how long maps run (it can't model economic snowballing), so
+  the round-total and team-total lines are blended with each team's **actual**
+  round distribution from their recent maps.
+- **Pre-veto map bets are veto-weighted.** Before the maps are locked, "Map 1"
+  means *whatever gets picked first*, so the model prices it as a probability
+  mixture over the likely maps — not a guess at one.
+- **Signals are tempered toward the sharp book.** When the model disagrees with
+  Pinnacle's no-vig fair price, it regresses partway toward Pinnacle before
+  computing EV (you set how much — `market trust` in AUTO). A wild
+  disagreement collapses to ~zero EV and drops out; only genuine soft-market
+  edges survive. Big gaps are flagged "verify inputs," not shown as free money.
+- **Longshots are skipped** (the tail is where models are noisiest and books
+  sharpest), duplicates are removed, and every signal still shows its receipts.
 
 ## Run it
 
@@ -103,17 +136,21 @@ detector. Most lines **should** be a SKIP; that's what +EV looks like.
 ## Files
 
     server.py             data engine + web server (vlr.gg parsing, API)
-    engine_markets.py     match/map market models (round DP, series DP, veto)
-    engine_odds.py        odds schema, paste parser, store, providers, EV join
-    engine_autopilot.py   background scanner
+    engine_markets.py     match/map market models (round DP, series DP, veto,
+                          empirical calibration)
+    engine_odds.py        odds schema, paste parser, de-vig, market tempering,
+                          store, EV join
+    engine_providers.py   automatic odds: Pinnacle API + vlr embedded books
+    engine_autopilot.py   background scanner (scan → price → odds → signals)
     engine_notify.py      Telegram / Discord alerts
     public/index.html     the dashboard
     test_parsers.py       offline parser tests (v7 suite)
-    test_engine.py        offline v8 engine tests (49 checks)
+    test_engine.py        offline v8 engine tests (82 checks)
     test_ui.js            offline UI/model tests
     deploy/               VPS installer + guide
     SETUP.md              plain-words setup
     WORKFLOW.md           the daily routine
+    UPDATING.md           how to update to a newer version
 
 18+ · informational only · bet responsibly. An edge is only an edge over
 hundreds of bets; variance owns any given night.
