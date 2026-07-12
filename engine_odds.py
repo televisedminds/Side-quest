@@ -310,51 +310,65 @@ def _sigmoid(x):
     return 1.0 / (1.0 + math.exp(-x))
 
 
-def fair_prob_map(rows):
-    """From all stored odds rows, pair up each market's two opposite sides (best
-    price per side) and return {(market,scope,sel,line): devigged_fair_prob} — the
-    sharp book's own implied probability with its margin removed. A big
-    model-vs-fair gap usually means a wrong input, not free money.
+# sharpness order: de-vig the SAME book's two sides, and when several books
+# price a market, trust the sharpest one's fair. NEVER pair side A from one book
+# with side B from another — different vig/timing fakes an arbitrage that de-vigs
+# to nonsense (the 2.16-with-4.75 bug).
+_BOOK_SHARPNESS = {"pinnacle": 3, "custom": 2, "provider": 2}
+def _book_rank(book):
+    return _BOOK_SHARPNESS.get((book or "").lower(), 1)
 
-    Correct pairing is essential and side-specific:
+def fair_prob_map(rows):
+    """{(market,scope,sel,line[,team]): fair_prob} — each market de-vigged from a
+    SINGLE book's own two opposite sides, preferring the sharpest book available.
+
+    Side-specific opposite pairing:
       moneyline / map_winner : (A, None) <-> (B, None)
       total_maps / round_total: (over, L) <-> (under, L)
       team_rounds            : (over, L, team) <-> (under, L, team)
       map/round handicap     : (A, L) <-> (B, -L)   (opposite bet is the mirror line)
     """
-    # index best odds by an exact, side-preserving key
-    best = {}
-    def put(k, odds):
-        if odds and (k not in best or odds > best[k]):
-            best[k] = odds
+    # per-book best odds, side-preserving
+    by_book = {}
     for r in rows:
-        mkt, scope = r.get("market"), r.get("scope") or "match"
-        sel, line = r.get("sel"), r.get("line")
-        team = r.get("team")
-        put((mkt, scope, sel, line, team), r.get("odds"))
+        b = r.get("book") or "book"
+        by_book.setdefault(b, {})
+        k = (r.get("market"), r.get("scope") or "match", r.get("sel"), r.get("line"), r.get("team"))
+        cur = by_book[b].get(k)
+        if r.get("odds") and (cur is None or r["odds"] > cur):
+            by_book[b][k] = r["odds"]
 
-    fair = {}
-    def pair(mkt, scope, ka, kb, out_a, out_b):
-        oa, ob = best.get(ka), best.get(kb)
-        if oa and ob:
-            pa = devig_two_way(oa, ob)
-            if pa is not None:
-                fair[out_a] = pa
-                fair[out_b] = 1 - pa
+    fair, fair_rank = {}, {}
+    def consider(out_key, pa, book):
+        if pa is None:
+            return
+        rk = _book_rank(book)
+        if out_key not in fair_rank or rk > fair_rank[out_key]:
+            fair[out_key] = pa
+            fair_rank[out_key] = rk
 
-    for (mkt, scope, sel, line, team), _o in list(best.items()):
-        if mkt in ("moneyline", "map_winner") and sel == "A":
-            pair(mkt, scope, (mkt, scope, "A", None, None), (mkt, scope, "B", None, None),
-                 (mkt, scope, "A", None), (mkt, scope, "B", None))
-        elif mkt in ("total_maps", "round_total") and sel == "over":
-            pair(mkt, scope, (mkt, scope, "over", line, None), (mkt, scope, "under", line, None),
-                 (mkt, scope, "over", line), (mkt, scope, "under", line))
-        elif mkt == "team_rounds" and sel == "over":
-            pair(mkt, scope, (mkt, scope, "over", line, team), (mkt, scope, "under", line, team),
-                 (mkt, scope, "over", line, team), (mkt, scope, "under", line, team))
-        elif mkt in ("map_handicap", "round_handicap") and sel == "A" and line is not None:
-            pair(mkt, scope, (mkt, scope, "A", line, None), (mkt, scope, "B", -line, None),
-                 (mkt, scope, "A", line), (mkt, scope, "B", -line))
+    for book, best in by_book.items():
+        for (mkt, scope, sel, line, team) in list(best.keys()):
+            if mkt in ("moneyline", "map_winner") and sel == "A":
+                pa = devig_two_way(best.get((mkt, scope, "A", None, None)),
+                                   best.get((mkt, scope, "B", None, None)))
+                consider((mkt, scope, "A", None), pa, book)
+                consider((mkt, scope, "B", None), None if pa is None else 1 - pa, book)
+            elif mkt in ("total_maps", "round_total") and sel == "over":
+                pa = devig_two_way(best.get((mkt, scope, "over", line, None)),
+                                   best.get((mkt, scope, "under", line, None)))
+                consider((mkt, scope, "over", line), pa, book)
+                consider((mkt, scope, "under", line), None if pa is None else 1 - pa, book)
+            elif mkt == "team_rounds" and sel == "over":
+                pa = devig_two_way(best.get((mkt, scope, "over", line, team)),
+                                   best.get((mkt, scope, "under", line, team)))
+                consider((mkt, scope, "over", line, team), pa, book)
+                consider((mkt, scope, "under", line, team), None if pa is None else 1 - pa, book)
+            elif mkt in ("map_handicap", "round_handicap") and sel == "A" and line is not None:
+                pa = devig_two_way(best.get((mkt, scope, "A", line, None)),
+                                   best.get((mkt, scope, "B", -line, None)))
+                consider((mkt, scope, "A", line), pa, book)
+                consider((mkt, scope, "B", -line), None if pa is None else 1 - pa, book)
     return fair
 
 
@@ -390,15 +404,25 @@ class OddsStore(object):
             return self._read().get(str(match_id)) or {"rows": [], "updated": None, "sources": []}
 
     def put(self, match_id, rows, source):
-        """Replace this source's rows for the match, keep other sources' rows."""
+        """Replace this SOURCE's rows for the match, keep other sources' rows.
+        Rows are tagged with `_src=source` so a source that emits rows under many
+        book names (e.g. 'vlr-embed' -> thunderpick, rainbet) is still cleanly
+        replaced each refresh instead of piling up duplicates."""
         with _STORE_LOCK:
             doc = self._read()
             cur = doc.get(str(match_id)) or {"rows": [], "sources": []}
-            kept = [r for r in cur.get("rows", []) if r.get("book") != source]
-            merged = kept + list(rows)
-            srcs = sorted(set([r.get("book") for r in merged if r.get("book")]))
+            kept = [r for r in cur.get("rows", []) if r.get("_src") != source]
+            fresh = []
+            for r in rows:
+                r = dict(r)
+                r["_src"] = source
+                r["_at"] = int(time.time() * 1000)
+                fresh.append(r)
+            merged = kept + fresh
+            srcs = sorted(set([r.get("_src") for r in merged if r.get("_src")]))
+            books = sorted(set([r.get("book") for r in merged if r.get("book")]))
             doc[str(match_id)] = {"rows": merged, "updated": int(time.time() * 1000),
-                                  "sources": srcs}
+                                  "sources": srcs, "books": books}
             # keep the store small: drop matches older than 14 days
             cutoff = time.time() * 1000 - 14 * 86400e3
             doc = {k: v for k, v in doc.items()

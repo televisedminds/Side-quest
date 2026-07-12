@@ -454,7 +454,9 @@ attempt("v7.16 linux OCR setup message",()=>{
     {id:"b1",team1:"EWCTEAM",team2:"XX",score1:null,score2:null,status:"upcoming",event:"Esports World Cup 2026",round:"QF",ts:Date.now()+3600e3},
     {id:"b2",team1:"VCTTEAM",team2:"YY",score1:null,score2:null,status:"upcoming",event:"Champions Tour 2026: Pacific Stage 2",round:"W1",ts:Date.now()+3600e3}]};
   var oldDay=S.day,oldTier=S.tier;
-  S.day=todayKey();S.tier="EWC";
+  // pin the day pill to the mock matches' own BKK day so this never flakes in
+  // the hour before BKK midnight (ts+1h could roll to tomorrow)
+  S.day=dayKeyBKK(fake2.matches[0].ts);S.tier="EWC";
   var st3={innerHTML:"",querySelectorAll:()=>[]};
   renderMatchList(st3,fake2,null,false,"empty");
   c("tier filter applies with day pill active",st3.innerHTML.indexOf("EWCTEAM")>-1&&st3.innerHTML.indexOf("VCTTEAM")===-1);

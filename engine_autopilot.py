@@ -47,6 +47,8 @@ DEFAULT_CFG = {
     "market_trust": 0.5,         # regress model->sharp-fair by this much before
                                  # pricing EV (0 = pure model, 1 = never fight the book)
     "kelly_frac": 0.25,
+    "bankroll": 0,               # set from the UI so phone alerts show a stake amount
+    "currency": "",
     "use_pinnacle": True,        # auto-pull Pinnacle's public odds board (every market)
     "use_vlr_odds": True,        # use the sponsor moneylines vlr embeds (free)
     "providers": {"custom_url": ""},
@@ -176,10 +178,14 @@ class Autopilot(object):
                 continue
             if force_match_ids:
                 continue
-            if m.get("status") not in ("upcoming", "live"):
+            # only PRE-MATCH: the match-market model prices from a standing start,
+            # so a live match (maps already played) would be mispriced. Skip live.
+            if m.get("status") != "upcoming":
                 continue
             if m.get("ts") and (m["ts"] - now_ms) > window:
                 continue
+            if m.get("ts") and (m["ts"] - now_ms) < -20 * 60e3:
+                continue                      # already started ~20min+ ago
             if MK.classify_tier(m.get("event")) not in cfg["tiers"]:
                 continue
             if m.get("team1") in ("TBD", "") or m.get("team2") in ("TBD", ""):
@@ -340,7 +346,7 @@ class Autopilot(object):
             "maps_order": model.get("maps_order"),
             "locked": model.get("locked_maps"),
             "odds_rows": len(stored.get("rows", [])),
-            "odds_sources": stored.get("sources") or [],
+            "odds_sources": stored.get("books") or stored.get("sources") or [],
             "ev_rows": ev_rows,
             "players_prefetched": prefetched,
         }
@@ -360,11 +366,22 @@ class Autopilot(object):
             fresh.append(r)
         if not fresh:
             return
-        lines = ["VALEV autopilot — %d new EV+ find(s):" % len(fresh)]
+        bank = float(self.cfg.get("bankroll") or 0)
+        cur = self.cfg.get("currency") or ""
+        lines = ["\U0001F3AF VALEV — %d new EV+ signal%s:" % (len(fresh), "" if len(fresh) == 1 else "s")]
         for r in fresh[:8]:
-            lines.append("• %s | %s %s %s%s @ %.2f — model %.0f%%, EV %+.1f%%, %s"
-                         % (r["match"], r["scope"], r["market"], r["sel_label"],
-                            (" %+g" % r["line"]) if r.get("line") is not None else "",
-                            r["odds"], r["model_p"] * 100, r["ev"] * 100, r["conf"]))
-        lines.append("Open VALEV to verify the receipts before betting.")
+            usedp = r.get("used_p", r.get("model_p"))
+            scope = "" if r["scope"] == "match" else (r["scope"] + " ")
+            line = (" %+g" % r["line"]) if r.get("line") is not None else ""
+            stake = ""
+            if bank > 0 and r.get("kelly"):
+                stake = " · stake %s%s" % (cur, int(round(r["kelly"] * bank)))
+            sharp = ""
+            if r.get("book_fair") is not None:
+                sharp = " (sharp %.0f%%)" % (r["book_fair"] * 100)
+            lines.append("• %s\n  %s%s %s%s @ %.2f (%s) — %.0f%%%s, EV %+.1f%%, %s%s"
+                         % (r["match"], scope, r["market"].replace("_", " "), r["sel_label"], line,
+                            r["odds"], r.get("book") or "book", usedp * 100, sharp,
+                            r["ev"] * 100, r["conf"], stake))
+        lines.append("↳ open VALEV, check the receipts, then place it on your book.")
         NT.send_all(ncfg, "\n".join(lines))

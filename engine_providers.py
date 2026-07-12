@@ -220,9 +220,10 @@ def pinnacle_find(board, vlr_t1, vlr_t2, vlr_ts=None, window_h=16):
 
 # ── vlr.gg embedded sponsor odds ────────────────────────────────────────────
 def parse_embedded_odds(html, team_names):
-    """Live pre-match moneylines that vlr.gg prints on upcoming match pages
+    """Pre-match moneylines vlr.gg prints on upcoming match pages
     ('TeamA 1.69 vs 2.09 TeamB Pre-match', one block per sponsor book).
-    Finished matches use a 'returned' layout — skipped on purpose."""
+    Skips post-match recaps ('returned') and anything flagged live — those are
+    not the pre-match line we model against."""
     rows = []
     t1 = team_names[0] if team_names else ""
     t2 = team_names[1] if len(team_names) > 1 else ""
@@ -231,24 +232,25 @@ def parse_embedded_odds(html, team_names):
         book_m = re.search(r'/img/pd/([a-z0-9\-]+)\.', b)
         book = book_m.group(1) if book_m else "book"
         txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", b))
-        if "returned" in txt.lower():
-            continue                      # post-match recap, not a live price
+        low = txt.lower()
+        if "returned" in low or "live" in low:
+            continue                      # post-match recap or a live line
         mm = re.search(r"(\d{1,2}\.\d{2})\s+vs\s+(\d{1,2}\.\d{2})", txt)
         if not mm:
             continue
         o1, o2 = float(mm.group(1)), float(mm.group(2))
         if not (1.01 <= o1 <= 60 and 1.01 <= o2 <= 60):
             continue
-        # which team does the first price belong to? the name printed before it
-        head = txt[:mm.start()]
-        first_team = None
-        if t1 and team_match(head[-40:], t1):
-            first_team = "A"
-        if t2 and team_match(head[-40:], t2):
-            # if both matched (shared words), fall back to page order
-            first_team = "A" if first_team == "A" and len(_nrm(t1)) >= len(_nrm(t2)) else "B"
-        if first_team is None:
-            first_team = "A"              # page order: left team first
+        # vig sanity: a real 2-way moneyline implies ~102-115%. Reject misreads.
+        implied = 1.0 / o1 + 1.0 / o2
+        if not (0.98 <= implied <= 1.30):
+            continue
+        # page order is team1-first; only flip if the text before the first
+        # price clearly names team 2 and NOT team 1
+        frag = txt[:mm.start()][-40:]
+        m1 = bool(t1 and team_match(frag, t1))
+        m2 = bool(t2 and team_match(frag, t2))
+        first_team = "B" if (m2 and not m1) else "A"
         second_team = "B" if first_team == "A" else "A"
         rows.append({"market": "moneyline", "scope": "match", "sel": first_team,
                      "sel_name": t1 if first_team == "A" else t2,

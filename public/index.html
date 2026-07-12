@@ -1429,31 +1429,40 @@ function mmTemper(pModel,pSharp){
 function mmBestOdds(market,scope,sel,line){
   var r=mmStoredOdds(market,scope,sel,line);return r?r.odds:null;}
 var _MM_FAIR=null,_MM_FAIR_AT=null;
+function _bookRank(b){b=(b||"").toLowerCase();return b==="pinnacle"?3:(b==="custom"||b==="provider")?2:1;}
 function mmFairMap(){
+  // de-vig each market from a SINGLE book's own two sides (never cross-book —
+  // pairing book X's A with book Y's B fakes an arbitrage), prefer the sharpest.
   if(_MM_FAIR&&_MM_FAIR_AT===MM.odds)return _MM_FAIR;
-  var fair={},rows=(MM.odds&&MM.odds.rows)||[];
+  var fair={},frank={},rows=(MM.odds&&MM.odds.rows)||[];
   function dv(oa,ob){if(!oa||!ob)return null;var ia=1/oa,ib=1/ob;return ia/(ia+ib);}
-  function best(mkt,sc,sel,line,team){
-    var b=null;rows.forEach(function(r){
-      if(r.market!==mkt||(r.scope||"match")!==sc||r.sel!==sel)return;
-      if(String(r.line==null?"":+r.line)!==String(line==null?"":+line))return;
-      if(team!==undefined&&(r.team||null)!==team)return;
-      if(!b||r.odds>b)b=r.odds;});return b;}
+  // per-book best odds
+  var byBook={};
   rows.forEach(function(r){
-    var mkt=r.market,sc=r.scope||"match",sel=r.sel,line=r.line;
-    if((mkt==="moneyline"||mkt==="map_winner")&&sel==="A"){
-      var pa=dv(best(mkt,sc,"A",null),best(mkt,sc,"B",null));
-      if(pa!=null){fair[mmKey(mkt,sc,"A",null)]=pa;fair[mmKey(mkt,sc,"B",null)]=1-pa;}
-    }else if((mkt==="total_maps"||mkt==="round_total")&&sel==="over"){
-      var po=dv(best(mkt,sc,"over",line),best(mkt,sc,"under",line));
-      if(po!=null){fair[mmKey(mkt,sc,"over",line)]=po;fair[mmKey(mkt,sc,"under",line)]=1-po;}
-    }else if(mkt==="team_rounds"&&sel==="over"){
-      var pt=dv(best(mkt,sc,"over",line,r.team||null),best(mkt,sc,"under",line,r.team||null));
-      if(pt!=null){fair[mmKey(mkt,sc,"over",line)+"|"+(r.team||"")]=pt;fair[mmKey(mkt,sc,"under",line)+"|"+(r.team||"")]=1-pt;}
-    }else if((mkt==="map_handicap"||mkt==="round_handicap")&&sel==="A"&&line!=null){
-      var ph=dv(best(mkt,sc,"A",line),best(mkt,sc,"B",-line));
-      if(ph!=null){fair[mmKey(mkt,sc,"A",line)]=ph;fair[mmKey(mkt,sc,"B",-line)]=1-ph;}}
-  });
+    var b=r.book||"book";byBook[b]=byBook[b]||{};
+    var k=(r.market)+"|"+(r.scope||"match")+"|"+r.sel+"|"+(r.line==null?"":+r.line)+"|"+(r.team||"");
+    if(r.odds&&(byBook[b][k]==null||r.odds>byBook[b][k]))byBook[b][k]=r.odds;});
+  function bk(o,k){return o[k]!=null?o[k]:null;}
+  function consider(key,pa,book){
+    if(pa==null)return;var rk=_bookRank(book);
+    if(frank[key]==null||rk>frank[key]){fair[key]=pa;frank[key]=rk;}}
+  Object.keys(byBook).forEach(function(book){
+    var o=byBook[book];
+    Object.keys(o).forEach(function(k){
+      var p=k.split("|"),mkt=p[0],sc=p[1],sel=p[2],line=(p[3]===""?null:+p[3]),team=p[4]||null;
+      if((mkt==="moneyline"||mkt==="map_winner")&&sel==="A"){
+        var pa=dv(bk(o,mkt+"|"+sc+"|A||"),bk(o,mkt+"|"+sc+"|B||"));
+        consider(mmKey(mkt,sc,"A",null),pa,book);consider(mmKey(mkt,sc,"B",null),pa==null?null:1-pa,book);
+      }else if((mkt==="total_maps"||mkt==="round_total")&&sel==="over"){
+        var po=dv(bk(o,mkt+"|"+sc+"|over|"+(line==null?"":line)+"|"),bk(o,mkt+"|"+sc+"|under|"+(line==null?"":line)+"|"));
+        consider(mmKey(mkt,sc,"over",line),po,book);consider(mmKey(mkt,sc,"under",line),po==null?null:1-po,book);
+      }else if(mkt==="team_rounds"&&sel==="over"){
+        var pt=dv(bk(o,mkt+"|"+sc+"|over|"+(line==null?"":line)+"|"+team),bk(o,mkt+"|"+sc+"|under|"+(line==null?"":line)+"|"+team));
+        consider(mmKey(mkt,sc,"over",line)+"|"+(team||""),pt,book);consider(mmKey(mkt,sc,"under",line)+"|"+(team||""),pt==null?null:1-pt,book);
+      }else if((mkt==="map_handicap"||mkt==="round_handicap")&&sel==="A"&&line!=null){
+        var ph=dv(bk(o,mkt+"|"+sc+"|A|"+line+"|"),bk(o,mkt+"|"+sc+"|B|"+(-line)+"|"));
+        consider(mmKey(mkt,sc,"A",line),ph,book);consider(mmKey(mkt,sc,"B",-line),ph==null?null:1-ph,book);}
+    });});
   _MM_FAIR=fair;_MM_FAIR_AT=MM.odds;return fair;}
 function mmFairOf(row){
   var f=mmFairMap();
@@ -1757,6 +1766,7 @@ function renderAuto(m){
       min_conf:$("ap-conf").value,tiers:tiers,
       market_trust:+($("ap-mt").value),max_odds:+($("ap-mo").value)||4.5,
       use_pinnacle:$("ap-pin").checked,use_vlr_odds:$("ap-vlr").checked,
+      kelly_frac:(SET.kellyFrac||0.25),bankroll:(parseFloat(SET.bankStart)||0)+BETS.reduce(function(a,b){return a+betPL(b);},0),currency:(SET.cur||""),
       notify:{telegram_chat:$("ap-tgc").value.trim(),discord_url:$("ap-dc").value.trim()},
       providers:{custom_url:$("ap-cu").value.trim()}};
     // keep the board's client-side tempering in sync with the engine setting

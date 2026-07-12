@@ -422,6 +422,57 @@ ok &= check("temper: trust 0.5 lands between model and sharp",
 ok &= check("temper: big disagreement shrinks a lot (25pp -> <15pp)",
             abs(OD.temper_toward_market(0.75, 0.50, 0.5) - 0.50) < 0.15, "")
 
+# ── 15. per-book de-vig (never pair side A of book X with side B of book Y) ──
+poison = [
+    {"market": "moneyline", "scope": "match", "sel": "A", "line": None, "odds": 2.19, "book": "pinnacle"},
+    {"market": "moneyline", "scope": "match", "sel": "B", "line": None, "odds": 1.62, "book": "pinnacle"},
+    {"market": "moneyline", "scope": "match", "sel": "A", "line": None, "odds": 2.16, "book": "rainbet"},
+    {"market": "moneyline", "scope": "match", "sel": "B", "line": None, "odds": 1.64, "book": "rainbet"},
+    {"market": "moneyline", "scope": "match", "sel": "A", "line": None, "odds": 1.16, "book": "thunderpick"},
+    {"market": "moneyline", "scope": "match", "sel": "B", "line": None, "odds": 4.75, "book": "thunderpick"},
+]
+fair_pb = OD.fair_prob_map(poison)
+pa_pb = fair_pb.get(("moneyline", "match", "A", None))
+ok &= check("devig: uses a single book's two sides, prefers sharp (Pinnacle)",
+            pa_pb is not None and abs(pa_pb - OD.devig_two_way(2.19, 1.62)) < 1e-9, pa_pb)
+ok &= check("devig: NOT the cross-book Frankenstein (~0.69)", pa_pb < 0.45, pa_pb)
+
+# ── 16. OddsStore replaces by source, no duplicate pile-up ──────────────────
+import tempfile as _tf
+_sp = _tf.mktemp(suffix=".json")
+st = OD.OddsStore(_sp)
+emb = [{"market": "moneyline", "scope": "match", "sel": "A", "line": None, "odds": 2.1, "book": "thunderpick"},
+       {"market": "moneyline", "scope": "match", "sel": "B", "line": None, "odds": 1.7, "book": "thunderpick"}]
+st.put("m1", emb, "vlr-embed")
+st.put("m1", emb, "vlr-embed")
+st.put("m1", emb, "vlr-embed")          # 3 refreshes of the SAME source
+got = st.get("m1")
+ok &= check("store: source refresh replaces, not accumulates (2 rows, not 6)",
+            len(got["rows"]) == 2, len(got["rows"]))
+st.put("m1", [{"market": "moneyline", "scope": "match", "sel": "A", "line": None, "odds": 2.2, "book": "pinnacle"},
+              {"market": "moneyline", "scope": "match", "sel": "B", "line": None, "odds": 1.6, "book": "pinnacle"}], "pinnacle")
+got2 = st.get("m1")
+ok &= check("store: a different source is kept alongside (4 rows, 2 sources)",
+            len(got2["rows"]) == 4 and set(got2["sources"]) == {"vlr-embed", "pinnacle"}, got2.get("sources"))
+try:
+    import os as _os
+    _os.unlink(_sp)
+except OSError:
+    pass
+
+# ── 17. embedded parser: page order, live/vig guards ────────────────────────
+emb_ok = PV.parse_embedded_odds(
+    '<a class="match-bet-item"><img src="/img/pd/rainbet.png"> 100 Thieves 2.10 vs 1.67 NRG Pre-match</a>',
+    ["100 Thieves", "NRG"])
+ok &= check("embed: team1-first page order (A=first price)",
+            len(emb_ok) == 2 and emb_ok[0]["sel"] == "A" and emb_ok[0]["odds"] == 2.10, emb_ok)
+ok &= check("embed: skips a live-flagged block",
+            PV.parse_embedded_odds('<a class="match-bet-item"><img src="/img/pd/x.png"> A 1.5 vs 2.5 B Live</a>',
+                                   ["A", "B"]) == [], "")
+ok &= check("embed: rejects impossible-vig misread (implied < 0.98)",
+            PV.parse_embedded_odds('<a class="match-bet-item"><img src="/img/pd/x.png"> A 3.00 vs 3.00 B Pre-match</a>',
+                                   ["A", "B"]) == [], "")
+
 print("\n" + ("ALL ENGINE TESTS PASSED" if ok else "SOME TESTS FAILED"))
 import sys
 sys.exit(0 if ok else 1)
