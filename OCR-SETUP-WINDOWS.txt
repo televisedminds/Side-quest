@@ -1,0 +1,46 @@
+========================================================
+ VALEV — SCREENSHOT ODDS SETUP (Windows, one-time)
+========================================================
+
+Screenshot-reading needs two free installs on your PC. ~5 minutes, once.
+
+STEP 1 — Install Tesseract (the text reader)
+--------------------------------------------
+1. Go to:  github.com/UB-Mannheim/tesseract/wiki
+2. Download the installer:  tesseract-ocr-w64-setup-....exe  (the 64-bit one)
+3. Run it. Click through with DEFAULT options (just keep pressing Next).
+   - Let it install to the default folder (C:\Program Files\Tesseract-OCR).
+
+STEP 2 — Install the two Python helpers
+---------------------------------------
+1. Press the Windows key, type  cmd , press Enter (opens a black window).
+2. Paste this line and press Enter:
+
+       pip install pytesseract Pillow
+
+   (If that says 'pip not found', try:  py -m pip install pytesseract Pillow )
+
+STEP 3 — Restart VALEV
+----------------------
+1. Close the VALEV black window if it's open.
+2. Double-click start-windows.bat again.
+
+DONE. Open a match — the purple "SCREENSHOT THE ODDS" box will now work.
+If it still shows the setup message, restart your PC once (Windows sometimes
+needs it to see the new Tesseract), then reopen start-windows.bat.
+
+------------------------------------------------------------------
+ HOW TO CAPTURE THE WHOLE ODDS BOARD IN ONE IMAGE (Chrome, on PC)
+------------------------------------------------------------------
+1. On the book's page, press  F12  (opens developer tools).
+2. Press  Ctrl+Shift+P .
+3. Type:  screenshot
+4. Click:  "Capture full size screenshot"
+   -> This saves the ENTIRE scrolling page (all players, all lines) as one PNG,
+      even the parts below what's visible. No more 3-4 screenshots.
+
+Easier alternative: install the free "GoFullPage" Chrome extension — one click
+captures the full page.
+
+Then in VALEV: open the match -> SCREENSHOT THE ODDS -> choose screenshot ->
+it reads every line and shows you which bets to place.
