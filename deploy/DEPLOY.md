@@ -4,6 +4,16 @@ Fifteen minutes, no experience needed. You'll end up with a real
 `https://` address you can open on any device, forever — the PC becomes
 optional.
 
+> **Already have a droplet from an older version? Don't make a new one.**
+> Jump to **"Updating to a newer VALEV version"** below — it's one command,
+> and your password, settings, and bet history are kept.
+
+**Why 24/7 matters in v8:** with the droplet always on, the **autopilot**
+scans, pulls live odds (Pinnacle + the books vlr.gg embeds), and **texts you
+EV+ bets via Telegram** even while your PC is off and you're asleep. The
+server is what makes the "signals to your phone" flow actually run around the
+clock.
+
 ## 1. Create the server
 
 Go to **digitalocean.com** → sign up → **Create → Droplet**:
@@ -63,19 +73,39 @@ systemctl status caddy      # confirm HTTPS proxy is healthy
 journalctl -u valev -f      # watch live engine logs (Ctrl+C to exit)
 ```
 
-## Updating to a newer VALEV version
+## Updating to a newer VALEV version (e.g. old version → v8.1)
+
+**One command.** Open your droplet's **Console** and paste:
 
 ```
-cd ~
-wget -O valev.zip "NEW_DL_LINK"
-unzip -o valev.zip
-systemctl restart valev
+bash <(curl -sSL https://raw.githubusercontent.com/televisedminds/Side-quest/claude/valorant-ev-betting-tool-kjih03/deploy/update-vps.sh)
 ```
-Then on your phone, pull-to-refresh (or reopen the home-screen icon). If the
-droplet was created before v7.16, also run this once so screenshot reading
-works: `apt install -y tesseract-ocr python3-pil && systemctl restart valev`
-Your password, bankroll, and bet sheet live in the *browser*, not the
-server, so they're untouched by updates.
+
+That downloads the latest code from GitHub, drops it into your existing
+install, and restarts the engine — leaving your `cache/` (logins, autopilot
+settings, saved odds) and your bet history (in the browser) untouched. It
+prints ✓ when the engine is back up.
+
+If that command can't find your folder, tell it where VALEV lives:
+```
+cd /root/valev7            # ← your existing VALEV folder
+bash deploy/update-vps.sh
+```
+
+**After updating — turn on the 24/7 signals (the whole point of v8):**
+1. On your phone, reopen the VALEV home-screen icon (or pull-to-refresh).
+2. Go to the **AUTO** tab. You should see **"Odds sources: Pinnacle ✓ live"**.
+3. Set up **Telegram alerts** (see SETUP.md §4 — @BotFather for a token,
+   @userinfobot for your chat id), paste them in, **save**, tap **test alerts**.
+4. Set autopilot **ON** → save. From now on it scans 24/7 and texts you EV+
+   bets even while your PC is off.
+
+No new software to install — v8 is still pure Python standard library. If your
+droplet predates v7.16 and screenshots don't read, run once:
+`apt install -y tesseract-ocr python3-pil && systemctl restart valev`.
+
+Your password, bankroll, and bet sheet live in the *browser*, not the server,
+so they survive every update.
 
 ## Cost & housekeeping
 

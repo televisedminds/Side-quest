@@ -18,7 +18,7 @@ if [ -z "$PASS" ]; then PASS=$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 14); e
 # --- Python engine, bound to localhost only; Caddy is the sole public entrypoint ---
 cat > /etc/systemd/system/valev.service <<UNIT
 [Unit]
-Description=VALEV kill-prop engine
+Description=VALEV Valorant EV engine
 After=network-online.target
 
 [Service]
