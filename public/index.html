@@ -1534,7 +1534,7 @@ function matchModelHTML(){
   for(var li=0;li<M.best_of;li++){
     html+='<select data-mmlock="'+li+'" style="width:auto;min-width:100px"><option value="">map '+(li+1)+': auto</option>'+
       pool.map(function(mp){return '<option'+((MM.lock[li]||"")===mp?" selected":"")+'>'+esc(mp)+'</option>';}).join("")+'</select>';}
-  html+='<button class="mini-btn" id="mm-relock">re-price</button><button class="mini-btn" id="mm-refresh" title="drop cache and re-pull team data">⟳</button></div></div>';
+  html+='<button class="mini-btn" id="mm-relock">re-price</button><span class="note" style="align-self:center">team data refreshes itself every 15 min</span></div></div>';
   // hot list
   if(built.hot.length){
     html+='<div class="sugg" style="border-color:#00e67655"><div class="lbl" style="color:var(--green)">EV+ RIGHT NOW — model vs the odds it can see (pasted/typed/provider)</div>';
@@ -1568,9 +1568,6 @@ function matchModelHTML(){
 function bindMatchModel(){
   var go=$("mm-go");if(go)go.onclick=loadMatchModel;
   var rl=$("mm-relock");if(rl)rl.onclick=function(){MM.model=null;loadMatchModel();};
-  var rf=$("mm-refresh");if(rf)rf.onclick=async function(){
-    try{await api("/api/cache/clear");}catch(_){}
-    MM.model=null;loadMatchModel();};
   document.querySelectorAll("[data-mmlock]").forEach(function(sel){
     sel.onchange=function(){MM.lock[+sel.dataset.mmlock]=sel.value;};});
   document.querySelectorAll("[data-mmgrp]").forEach(function(b){

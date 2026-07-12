@@ -630,7 +630,7 @@ def _parse_rounds(chunk):
     if i == -1:
         return None
     block = chunk[i:]
-    for stopper in ('ovw-filter', 'wf-filter-inset', 'class="vm-stats-game[ "]'):
+    for stopper in ('ovw-filter', 'wf-filter-inset', 'mod-overview'):
         s = block.find(stopper)
         if s > -1:
             block = block[:s]
