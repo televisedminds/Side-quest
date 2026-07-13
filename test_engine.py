@@ -598,6 +598,41 @@ ok &= check("oddspapi: player kills parsed w/ player+line",
 _blk = PV.scan_url("x", lambda u, **k: "<html><title>Just a moment...</title>cf-chl", ["A", "B"], OD.parse_match_odds_text)
 ok &= check("url-scan: Cloudflare page reported blocked, not crashed", _blk["kind"] == "blocked", _blk)
 
+# ── 22. odds-api.io / PandaScore named-market normalizer ────────────────────
+_named = {"bookmakers": [{"bookmaker": "pinnacle", "markets": [
+    {"market": "Match Winner", "outcomes": [{"outcome": "BBL", "odds": 1.8}, {"outcome": "NRG", "odds": 2.0}]},
+    {"market": "Map Handicap", "outcomes": [{"outcome": "BBL", "handicap": -1.5, "odds": 3.2},
+                                            {"outcome": "NRG", "handicap": 1.5, "odds": 1.33}]},
+    {"market": "Total Maps", "outcomes": [{"outcome": "Over", "line": 2.5, "odds": 2.05},
+                                          {"outcome": "Under", "line": 2.5, "odds": 1.75}]},
+    {"market": "Map 1 Winner", "outcomes": [{"outcome": "BBL", "odds": 1.9}, {"outcome": "NRG", "odds": 1.95}]},
+    {"market": "Player Kills - keiko", "outcomes": [{"outcome": "Over", "handicap": 14.5, "odds": 1.85},
+                                                    {"outcome": "Under", "handicap": 14.5, "odds": 1.9}]}]}]}
+_nrows, _nseen = PV._normalize_named_odds(_named, "straight", "BBL Esports", "NRG", "odds-api.io")
+def _has(mkt, sel, scope="match", line=None, player=None):
+    return any(r["market"] == mkt and r["sel"] == sel and r["scope"] == scope
+              and (line is None or r["line"] == line) and (player is None or r.get("player") == player)
+              for r in _nrows)
+ok &= check("named: moneyline both sides by name", _has("moneyline", "A") and _has("moneyline", "B"), _nrows)
+ok &= check("named: map handicap ±1.5 by name", _has("map_handicap", "A", "match", -1.5) and _has("map_handicap", "B", "match", 1.5), _nrows)
+ok &= check("named: total maps o/u", _has("total_maps", "over", "match", 2.5), _nrows)
+ok &= check("named: map1 winner scoped", _has("map_winner", "A", "map1"), _nrows)
+ok &= check("named: player kills w/ player+line", _has("player_kills", "over", "match", 14.5, "keiko"), _nrows)
+# key-as-outcome shape {book:{market:{outcome:odds}}}
+_ks, _ = PV._normalize_named_odds({"pinnacle": {"Moneyline": {"BBL": 1.8, "NRG": 2.05}}},
+                                  "straight", "BBL", "NRG", "x")
+ok &= check("named: {book:{market:{outcome:odds}}} shape",
+            any(r["market"] == "moneyline" and r["sel"] == "A" and r["odds"] == 1.8 and r["book"] == "pinnacle" for r in _ks), _ks)
+# flat list of entries
+_fl, _ = PV._normalize_named_odds([{"bookmaker": "tp", "market": "Match Winner", "outcome": "BBL", "odds": 1.77},
+                                   {"bookmaker": "tp", "market": "Match Winner", "outcome": "NRG", "odds": 2.1}],
+                                  "straight", "BBL", "NRG", "x")
+ok &= check("named: flat entry list", len([r for r in _fl if r["market"] == "moneyline"]) == 2, _fl)
+# adapters degrade cleanly with no key
+ok &= check("adapters: no key -> clean error, no crash",
+            PV.fetch_odds_api_io("", {"team1": "A", "team2": "B"}, lambda u, **k: "")["error"]
+            and PV.fetch_pandascore("", {"team1": "A", "team2": "B"}, lambda u, **k: "")["error"], "")
+
 print("\n" + ("ALL ENGINE TESTS PASSED" if ok else "SOME TESTS FAILED"))
 import sys
 sys.exit(0 if ok else 1)

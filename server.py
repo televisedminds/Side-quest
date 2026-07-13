@@ -1555,7 +1555,7 @@ def ocr_parse_board(image_bytes):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "VALEV/8.2"
+    server_version = "VALEV/8.3"
 
     def log_message(self, fmt, *args):
         sys.stdout.write("  [%s] %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
@@ -1687,6 +1687,37 @@ document.getElementById("f").onsubmit=function(ev){
                 stored = AUTOPILOT.store.put(mid, parsed["rows"], str(payload.get("book") or "paste"))
                 return self._send(200, {"parsed": parsed, "stored": stored,
                                         "teams": tnames})
+            if path == "/api/odds/test-provider":
+                prov = str(payload.get("provider") or "").strip()
+                key = str(payload.get("key") or "").strip()
+                mid = str(payload.get("match_id") or "").strip()
+                if not prov or not key:
+                    return self._err("need provider and key", 400)
+                if mid:
+                    try:
+                        md = get_match(mid, with_rosters=False)
+                        tms = md.get("teams") or []
+                        m = {"id": mid, "team1": tms[0]["name"] if tms else "",
+                             "team2": tms[1]["name"] if len(tms) > 1 else "", "ts": md.get("ts")}
+                    except Exception:
+                        m = {"id": mid, "team1": payload.get("team1") or "",
+                             "team2": payload.get("team2") or "", "ts": None}
+                else:
+                    m = {"id": "", "team1": payload.get("team1") or "",
+                         "team2": payload.get("team2") or "", "ts": None}
+                fn = {"oddspapi": PV.fetch_oddspapi, "oddsapiio": PV.fetch_odds_api_io,
+                      "pandascore": PV.fetch_pandascore}.get(prov)
+                if not fn:
+                    return self._err("unknown provider (oddspapi/oddsapiio/pandascore)", 400)
+                try:
+                    res = fn(key, m, http_get)
+                except Exception as e:
+                    return self._err("%s: %s" % (type(e).__name__, e), 502)
+                sample = (res.get("rows") or [])[:12]
+                return self._send(200, {"provider": prov, "matched": res.get("matched"),
+                                        "rows": len(res.get("rows") or []),
+                                        "seen_markets": res.get("seen_markets"),
+                                        "error": res.get("error"), "sample": sample})
             if path == "/api/odds/scan-url":
                 mid = str(payload.get("match_id") or "").strip()
                 url = (payload.get("url") or "").strip()
@@ -1816,7 +1847,7 @@ document.getElementById("f").onsubmit=function(ev){
                 except Exception as e:
                     net = {"ok": False, "detail": str(e)}
                 return self._send(200, {
-                    "engine": "VALEV v8.2 local", "python": sys.version.split()[0],
+                    "engine": "VALEV v8.3 local", "python": sys.version.split()[0],
                     "autopilot": {"enabled": bool(AUTOPILOT.cfg.get("enabled")),
                                   "busy": AUTOPILOT.busy,
                                   "scanned_at": AUTOPILOT.state.get("scanned_at"),

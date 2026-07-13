@@ -36,6 +36,7 @@ shows exactly which sources are alive.
 import json
 import re
 import time
+import urllib.parse
 
 PINNACLE_HOST = "https://guest.api.arcadia.pinnacle.com/0.1"
 # the public key Pinnacle's own website ships to every visitor
@@ -437,3 +438,220 @@ def scan_url(url, http_get, team_names, paste_parser):
     return {"rows": parsed.get("rows") or [], "kind": "html",
             "note": ("read %d odds rows from the page text" % n) if n else
                     "no odds found in that page's text — it may load odds via JavaScript; use paste/OddsPapi instead"}
+
+
+# ── shared: map a human market name + outcome to our schema ─────────────────
+_MAP_NUM = re.compile(r"\bmap\s*([1-5])\b", re.I)
+
+def _classify_market_name(market, outcome, team_a_name, team_b_name):
+    """Given readable market + outcome names (odds-api.io / PandaScore style),
+    return (market, scope, sel, line, player) in OUR schema, or None. Never
+    guesses a bet from an unrecognized name — returns None so it's skipped."""
+    mk = (market or "").lower()
+    oc = (outcome or "").lower()
+    mm = _MAP_NUM.search(mk) or _MAP_NUM.search(oc)
+    scope = ("map%s" % mm.group(1)) if mm else "match"
+
+    def side_by_team(text):
+        if team_match(text, team_a_name):
+            return "A"
+        if team_match(text, team_b_name):
+            return "B"
+        return None
+
+    def ou(text):
+        if "over" in text or text.strip() in ("o", "más", "+"):
+            return "over"
+        if "under" in text or text.strip() in ("u", "-"):
+            return "under"
+        return None
+
+    # player kills (props)
+    if "kill" in mk or "kill" in oc:
+        # player name usually sits in the market name ("Player Kills - keiko") or a
+        # dedicated field the caller passes as team_a placeholder; try the market tail
+        player = None
+        m2 = re.search(r"[-:]\s*([A-Za-z0-9_.]{2,20})\s*$", market or "")
+        if m2:
+            player = m2.group(1)
+        side = ou(oc) or ou(mk)
+        return ("player_kills", scope, side, None, player) if side else None
+
+    # totals (maps or rounds)
+    if "total" in mk or "over/under" in mk or "o/u" in mk:
+        side = ou(oc) or ou(mk)
+        if not side:
+            return None
+        if "round" in mk:
+            return ("round_total", scope if scope != "match" else "map1", side, None, None)
+        return ("total_maps", "match", side, None, None)
+
+    # handicap (maps or rounds)
+    if "handicap" in mk or "spread" in mk:
+        sel = side_by_team(outcome) or side_by_team(market)
+        if not sel:
+            return None
+        return (("round_handicap" if "round" in mk else "map_handicap"),
+                (scope if "round" in mk else "match"), sel, None, None)
+
+    # winner / moneyline (match or map)
+    if any(w in mk for w in ("winner", "moneyline", "money line", "to win", "1x2", "match result", "head to head", "h2h")) \
+            or mk.strip() in ("match", "map", "result"):
+        sel = side_by_team(outcome) or side_by_team(market)
+        if not sel:
+            return None
+        return (("map_winner" if scope != "match" else "moneyline"), scope, sel, None, None)
+    return None
+
+
+def _num(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def _looks_book(k):
+    k = (k or "").lower()
+    return any(b in k for b in ("pinnacle", "bet365", "thunderpick", "ggbet", "gg.bet",
+                                "rivalry", "1xbet", "betway", "unibet", "draftkings", "fanduel",
+                                "parimatch", "betano", "stake"))
+
+def _walk_odds_entries(node, book=None, market=None, line=None, _depth=0, _out=None):
+    """Flatten a variety of odds-JSON shapes into (bookmaker, market, outcome,
+    odds, line) tuples, carrying bookmaker/market/line CONTEXT down the tree so a
+    market name on a parent applies to its child outcomes. Handles:
+      - flat lists of odds entries
+      - bookmaker -> markets[] -> outcomes[]  (sibling market name)
+      - {book: {market: {outcome: decimal_odds}}}  (keys as labels/outcomes)"""
+    out = [] if _out is None else _out
+    if _depth > 8 or node is None:
+        return out
+    if isinstance(node, list):
+        for it in node:
+            _walk_odds_entries(it, book, market, line, _depth + 1, out)
+        return out
+    if not isinstance(node, dict):
+        return out
+    b = node.get("bookmaker") or node.get("book") or node.get("bookmakerName") or book
+    m = node.get("market") or node.get("marketName") or node.get("market_name") or node.get("marketType") or market
+    ln = node.get("line", node.get("handicap", node.get("points", node.get("hcp", line))))
+    outcome = node.get("outcome") or node.get("name") or node.get("selection") or node.get("label")
+    odds = node.get("odds") or node.get("price") or node.get("decimal") or node.get("value") or node.get("odd")
+    if _num(odds) and (outcome or m):
+        out.append((b, m, outcome, _num(odds), _num(ln)))
+    _CTX = ("bookmaker", "book", "bookmakerName", "market", "marketName", "market_name",
+            "marketType", "outcome", "name", "selection", "label", "odds", "price",
+            "decimal", "value", "odd", "line", "handicap", "points", "hcp")
+    for k, v in node.items():
+        if k in _CTX:
+            continue
+        if isinstance(v, (int, float)) and _num(v) is not None and 1.01 <= _num(v) <= 200:
+            # {market: {outcomeName: decimalOdds}} — key is the outcome, value the odds
+            out.append((b, m, k, _num(v), ln))
+        elif isinstance(v, (list, dict)):
+            if _looks_book(k):
+                _walk_odds_entries(v, k, m, ln, _depth + 1, out)     # k is a bookmaker label
+            elif m is None:
+                _walk_odds_entries(v, b, k, ln, _depth + 1, out)     # k is a market label
+            else:
+                _walk_odds_entries(v, b, m, ln, _depth + 1, out)
+    return out
+
+
+def _normalize_named_odds(odds_json, ori, team_a, team_b, default_book):
+    """odds-api.io / PandaScore style -> our rows, by human market names. Sides
+    are resolved by NAME-matching each outcome to the vlr team names (team_a =
+    vlr team A), so no positional orientation flip is needed."""
+    rows, seen = [], set()
+    for (book, market, outcome, odds, line) in _walk_odds_entries(odds_json):
+        if not odds:
+            continue
+        seen.add((market or "?")[:40])
+        cls = _classify_market_name(market, outcome, team_a, team_b)
+        if not cls:
+            continue
+        mkt, scope, sel, _l, player = cls
+        row = {"market": mkt, "scope": scope, "sel": sel,
+               "sel_name": outcome or "", "line": line, "odds": odds,
+               "book": (book or default_book)}
+        if player:
+            row["player"] = player
+        if mkt in ("map_handicap", "round_handicap", "total_maps", "round_total",
+                   "player_kills") and line is None:
+            continue          # these markets are meaningless without a line
+        rows.append(row)
+    return rows, sorted(seen)[:25]
+
+
+# ── odds-api.io (esports; readable market names; free tier) ─────────────────
+ODDSAPIIO = "https://api.odds-api.io/v3"
+
+def fetch_odds_api_io(api_key, match, http_get):
+    """Find the Valorant event on odds-api.io by team names, pull its odds, and
+    normalize by market name. Returns {rows, matched, seen_markets, error}."""
+    if not api_key:
+        return {"rows": [], "matched": False, "seen_markets": [], "error": "no odds-api.io key"}
+    t1, t2 = match.get("team1"), match.get("team2")
+    key = urllib.parse.quote(api_key)
+    ev_id, ori = None, "straight"
+    try:
+        q = urllib.parse.quote((t1 or "").split()[0] if t1 else "")
+        txt = http_get("%s/events/search?query=%s&apiKey=%s" % (ODDSAPIIO, q, key))
+        events = json.loads(txt)
+        events = events if isinstance(events, list) else (events.get("events") or events.get("data") or [])
+    except Exception as e:
+        return {"rows": [], "matched": False, "seen_markets": [], "error": "events: %s" % e}
+    for ev in events:
+        home = ev.get("home") or ev.get("homeTeam") or ev.get("team1")
+        away = ev.get("away") or ev.get("awayTeam") or ev.get("team2")
+        o = match_teams_to_vlr(home, away, t1, t2)
+        if o:
+            ev_id, ori = ev.get("id") or ev.get("eventId"), o
+            break
+    if not ev_id:
+        return {"rows": [], "matched": False, "seen_markets": [], "error": "no odds-api.io event matched"}
+    try:
+        od = json.loads(http_get("%s/odds?eventId=%s&apiKey=%s" % (ODDSAPIIO, urllib.parse.quote(str(ev_id)), key)))
+    except Exception as e:
+        return {"rows": [], "matched": True, "seen_markets": [], "error": "odds: %s" % e}
+    rows, seen = _normalize_named_odds(od, ori, t1, t2, "odds-api.io")
+    return {"rows": rows, "matched": True, "seen_markets": seen, "error": None}
+
+
+# ── PandaScore (esports; Bearer token; match-level odds) ────────────────────
+PANDASCORE = "https://api.pandascore.co"
+
+def fetch_pandascore(api_key, match, http_get):
+    """PandaScore Valorant match odds. Bearer token (also accepted as ?token=).
+    Match markets (winner) mainly — PandaScore is stats-first, so kill props are
+    usually absent; we map what's there and report the rest."""
+    if not api_key:
+        return {"rows": [], "matched": False, "seen_markets": [], "error": "no PandaScore key"}
+    t1, t2 = match.get("team1"), match.get("team2")
+    tok = urllib.parse.quote(api_key)
+    # find the upcoming/running match by team names
+    mid, ori = None, "straight"
+    try:
+        for status in ("running", "upcoming"):
+            txt = http_get("%s/valorant/matches/%s?token=%s&per_page=50" % (PANDASCORE, status, tok))
+            arr = json.loads(txt)
+            for mm in (arr if isinstance(arr, list) else []):
+                opps = [ (o.get("opponent") or {}).get("name") for o in (mm.get("opponents") or []) ]
+                if len(opps) >= 2:
+                    o = match_teams_to_vlr(opps[0], opps[1], t1, t2)
+                    if o:
+                        mid, ori = mm.get("id"), o
+                        break
+            if mid:
+                break
+    except Exception as e:
+        return {"rows": [], "matched": False, "seen_markets": [], "error": "matches: %s" % e}
+    if not mid:
+        return {"rows": [], "matched": False, "seen_markets": [], "error": "no PandaScore match matched"}
+    try:
+        od = json.loads(http_get("%s/valorant/matches/%s/odds?token=%s" % (PANDASCORE, urllib.parse.quote(str(mid)), tok)))
+    except Exception as e:
+        return {"rows": [], "matched": True, "seen_markets": [], "error": "odds: %s" % e}
+    rows, seen = _normalize_named_odds(od, ori, t1, t2, "pandascore")
+    return {"rows": rows, "matched": True, "seen_markets": seen, "error": None}

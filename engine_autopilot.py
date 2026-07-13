@@ -55,7 +55,7 @@ DEFAULT_CFG = {
     "use_vlr_odds": True,        # use the sponsor moneylines vlr embeds (free)
     "include_props": True,       # price player KILL props too (the v6 strong analysis)
     "prop_targets": True,        # emit target-price heads-ups for players with no odds
-    "providers": {"custom_url": "", "oddspapi_key": ""},
+    "providers": {"custom_url": "", "oddspapi_key": "", "oddsapiio_key": "", "pandascore_key": ""},
     "notify": {"telegram_token": "", "telegram_chat": "", "discord_url": "",
                "on_new_ev": True},
 }
@@ -273,18 +273,22 @@ class Autopilot(object):
         # 2. vlr's embedded sponsor moneylines (free — came with the match page)
         if cfg.get("use_vlr_odds") and md.get("book_odds"):
             self.store.put(mid, md["book_odds"], "vlr-embed")
-        # 3. OddsPapi aggregator (the auto path for PLAYER PROPS, if key set)
-        opkey = (cfg.get("providers") or {}).get("oddspapi_key")
-        if opkey:
-            op = PV.fetch_oddspapi(opkey, {"id": mid, "team1": teams[0]["name"],
-                                           "team2": teams[1]["name"], "ts": md.get("ts")},
-                                   ctx["http_get"])
-            if op["rows"]:
-                self.store.put(mid, op["rows"], "oddspapi")
-                log.append("match %s: oddspapi %d row(s)%s" % (mid, len(op["rows"]),
-                           (" (markets %s)" % ",".join(op["seen_markets"][:8])) if op["seen_markets"] else ""))
-            elif op["error"]:
-                log.append("match %s oddspapi: %s" % (mid, op["error"]))
+        # 3. odds aggregators (the auto path for PLAYER PROPS, if a key is set)
+        provs = cfg.get("providers") or {}
+        _match = {"id": mid, "team1": teams[0]["name"], "team2": teams[1]["name"], "ts": md.get("ts")}
+        for src, keyname, fn in (("oddspapi", "oddspapi_key", PV.fetch_oddspapi),
+                                 ("oddsapiio", "oddsapiio_key", PV.fetch_odds_api_io),
+                                 ("pandascore", "pandascore_key", PV.fetch_pandascore)):
+            k = provs.get(keyname)
+            if not k:
+                continue
+            res = fn(k, _match, ctx["http_get"])
+            if res["rows"]:
+                self.store.put(mid, res["rows"], src)
+                log.append("match %s: %s %d row(s)%s" % (mid, src, len(res["rows"]),
+                           (" (markets %s)" % ",".join(res["seen_markets"][:8])) if res.get("seen_markets") else ""))
+            elif res.get("error"):
+                log.append("match %s %s: %s" % (mid, src, res["error"]))
         # 4. your own odds URL, if set
         prov = OD.fetch_provider(cfg.get("providers"), {
             "id": mid, "team1": teams[0]["name"], "team2": teams[1]["name"],

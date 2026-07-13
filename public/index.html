@@ -11,7 +11,7 @@
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="manifest" href="/manifest.json">
-<title>VALEV v8.2 — Valorant EV engine (local)</title>
+<title>VALEV v8.3 — Valorant EV engine (local)</title>
 <style>
 :root{
   --bg:#0a0d15; --panel:#0e1320; --card:#121927; --card2:#0d1220;
@@ -314,7 +314,7 @@ pre.health{font:10px/1.6 var(--mono);color:var(--muted);background:var(--card2);
 <div class="wrap">
   <div class="hdr">
     <span class="logo"><i>●</i> VALEV</span>
-    <span class="vbadge">v8.2 · LOCAL ENGINE</span>
+    <span class="vbadge">v8.3 · LOCAL ENGINE</span>
     <span class="dot" id="dot" title="engine status"></span>
     <span class="stamp" id="stamp"></span>
     <span class="hspace"></span>
@@ -1738,9 +1738,14 @@ function renderAuto(m){
       '<label style="font-size:11px"><input type="checkbox" id="ap-ptg" style="width:auto"'+(cfg.prop_targets!==false?" checked":"")+'> target prices</label></div></div>'+
     '<div><div class="lbl">max stake per bet (% bankroll)</div><select id="ap-cap">'+[2,3,5,10].map(function(x){return '<option'+((cfg.max_stake_pct||5)===x?" selected":"")+'>'+x+'</option>';}).join("")+'</select></div>'+
     '<div><div class="lbl">¼-Kelly fraction</div><select id="ap-kf">'+[[0.1,"10%"],[0.25,"25%"],[0.5,"50%"]].map(function(x){return '<option value="'+x[0]+'"'+((cfg.kelly_frac||0.25)===x[0]?" selected":"")+'>'+x[1]+'</option>';}).join("")+'</select></div></div>';
+  html+='<div class="g3">'+
+    '<div><div class="lbl">OddsPapi key <span style="color:var(--dim)">(oddspapi.io — props)</span></div><input id="ap-op" placeholder="apiKey" value="'+esc((cfg.providers||{}).oddspapi_key||"")+'"><button class="stbtn" data-provtest="oddspapi" style="margin-top:4px">test this key</button></div>'+
+    '<div><div class="lbl">odds-api.io key <span style="color:var(--dim)">(esports)</span></div><input id="ap-oa" placeholder="apiKey" value="'+esc((cfg.providers||{}).oddsapiio_key||"")+'"><button class="stbtn" data-provtest="oddsapiio" style="margin-top:4px">test this key</button></div>'+
+    '<div><div class="lbl">PandaScore token <span style="color:var(--dim)">(match markets)</span></div><input id="ap-ps" placeholder="token" value="'+esc((cfg.providers||{}).pandascore_key||"")+'"><button class="stbtn" data-provtest="pandascore" style="margin-top:4px">test this key</button></div></div>';
+  html+='<div id="prov-test-msg" class="note" style="margin:2px 0 6px"></div>';
   html+='<div class="g2">'+
-    '<div><div class="lbl">OddsPapi key — auto KILL-prop odds from 350+ books (free at oddspapi.io)</div><input id="ap-op" placeholder="paste your OddsPapi apiKey" value="'+esc((cfg.providers||{}).oddspapi_key||"")+'"></div>'+
-    '<div><div class="lbl">Odds API — custom JSON URL (optional, {team1}/{team2}/{id}/{date})</div><input id="ap-cu" placeholder="https://your-endpoint/odds?m={team1}-vs-{team2}" value="'+esc((cfg.providers||{}).custom_url||"")+'"></div></div>';
+    '<div><div class="lbl">Odds API — custom JSON URL (optional, {team1}/{team2}/{id}/{date})</div><input id="ap-cu" placeholder="https://your-endpoint/odds?m={team1}-vs-{team2}" value="'+esc((cfg.providers||{}).custom_url||"")+'"></div>'+
+    '<div></div></div>';
   html+='<div class="g2">'+
     '<div><div class="lbl">Telegram bot token (via @BotFather)</div><input id="ap-tgt" placeholder="123456:ABC…" value="'+esc((cfg.notify||{}).telegram_token||"")+'"></div>'+
     '<div><div class="lbl">Telegram chat id (via @userinfobot)</div><input id="ap-tgc" placeholder="e.g. 123456789" value="'+esc((cfg.notify||{}).telegram_chat||"")+'"></div></div>';
@@ -1804,7 +1809,8 @@ function renderAuto(m){
       max_stake_pct:+($("ap-cap").value)||5,kelly_frac:+($("ap-kf").value)||0.25,
       bankroll:(parseFloat(SET.bankStart)||0)+BETS.reduce(function(a,b){return a+betPL(b);},0),currency:(SET.cur||""),
       notify:{telegram_chat:$("ap-tgc").value.trim(),discord_url:$("ap-dc").value.trim()},
-      providers:{custom_url:$("ap-cu").value.trim(),oddspapi_key:$("ap-op").value.trim()}};
+      providers:{custom_url:$("ap-cu").value.trim(),oddspapi_key:$("ap-op").value.trim(),
+                 oddsapiio_key:$("ap-oa").value.trim(),pandascore_key:$("ap-ps").value.trim()}};
     // keep the board's client-side tempering in sync with the engine setting
     SET.marketTrust=+($("ap-mt").value);lsSet("valev71_set",SET);
     var tok=$("ap-tgt").value.trim();
@@ -1818,6 +1824,25 @@ function renderAuto(m){
   var ts=$("ap-test");if(ts)ts.onclick=async function(){
     try{var r=await apiPost("/api/notify/test",{});AUTO.msg="alert test: "+JSON.stringify(r.result);}catch(e){AUTO.msg="test failed: "+e.message;}
     renderAll();};
+  document.querySelectorAll("[data-provtest]").forEach(function(b){
+    b.onclick=async function(){
+      var prov=b.dataset.provtest;
+      var key=({oddspapi:"ap-op",oddsapiio:"ap-oa",pandascore:"ap-ps"})[prov];
+      var kv=$(key)?$(key).value.trim():"";
+      var msg=$("prov-test-msg");
+      if(!kv){if(msg)msg.textContent="paste the key first";return;}
+      // pick an upcoming match to test against so team-matching runs
+      var testMid=(AUTO.data&&AUTO.data.state&&(AUTO.data.state.matches||[])[0]||{}).match_id
+        ||(S.sched&&(S.sched.matches||[]).filter(function(m){return m.status==="upcoming"&&m.team1!=="TBD";})[0]||{}).id||"";
+      if(msg)msg.innerHTML='<span class="spinner">◌</span> testing '+esc(prov)+' key against a live match…';
+      try{
+        var r=await apiPost("/api/odds/test-provider",{provider:prov,key:kv,match_id:testMid});
+        if(r.error&&!r.rows)msg.innerHTML='<span style="color:var(--amber)">'+esc(prov)+': '+esc(r.error)+'</span>';
+        else msg.innerHTML='<span style="color:var(--green)">✓ '+esc(prov)+': matched='+r.matched+', '+r.rows+' odds row(s)</span>'+
+          (r.seen_markets&&r.seen_markets.length?'<br><span style="color:var(--dim);font-size:10px">markets seen: '+esc(r.seen_markets.join(" · "))+'</span>':'')+
+          (r.sample&&r.sample.length?'<br><span style="color:var(--dim);font-size:10px">e.g. '+esc(r.sample.slice(0,4).map(function(x){return x.market+" "+x.sel+(x.line!=null?" "+x.line:"")+" @"+x.odds;}).join(", "))+'</span>':'');
+      }catch(e){msg.innerHTML='<span style="color:#ff8899">'+esc(e.message)+'</span>';}
+    };});
   var rl=$("ap-reload");if(rl)rl.onclick=loadAuto;
   document.querySelectorAll("[data-apopen]").forEach(function(b){
     b.onclick=function(){S.tab="sched";openMatch(b.dataset.apopen);};});

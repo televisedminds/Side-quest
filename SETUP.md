@@ -89,14 +89,22 @@ You mostly don't do anything here. The engine pulls odds itself:
 - **vlr-embedded books (automatic):** the sponsor moneylines vlr.gg prints on
   match pages (Thunderpick, Rainbet…).
 
-**Player KILL props (your strongest analysis) — auto:**
-Books don't expose Valorant kill props to scrapers, but **OddsPapi** aggregates
-them from 350+ books (Thunderpick included) behind one free key:
-1. Go to **oddspapi.io** → sign up (free, no card) → copy your **apiKey**.
-2. AUTO tab → paste it into the **OddsPapi key** field → save.
-That's it — the autopilot now pulls kill-prop odds and sends you prop EV+
-signals. Even without a key, it always shows **target prices** (the model % and
-the odds to look for) for every player, so you're never empty-handed.
+**Auto odds via an aggregator key (pick any one — all free-tier):**
+Books don't expose their odds to scrapers, but aggregators do, behind one key.
+The AUTO tab has a field + a **"test this key"** button for each — paste a key,
+hit test, and it tells you right away how many odds rows and which markets it
+found for a live match:
+- **OddsPapi** (oddspapi.io) — 350+ books, best for **player kill props**.
+- **odds-api.io** — esports, 265+ books, readable markets (winner/handicap/
+  totals, sometimes props).
+- **PandaScore** — match markets (winner/maps); stats-first, usually no props.
+
+Sign up (free, no card), copy the key, paste it in the matching field, press
+**test this key**, then **save**. From then on those odds flow into your
+signals automatically. Even with NO key, the autopilot always shows **target
+prices** (each player's model % + the odds to look for), so you're never empty-
+handed. Tip: use the test button first — if a provider returns 0 rows for your
+matches, try another; they cover different tournaments.
 
 Two optional add-ons if you want more:
 
