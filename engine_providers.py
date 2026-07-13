@@ -259,3 +259,181 @@ def parse_embedded_odds(html, team_names):
                      "sel_name": t2 if first_team == "A" else t1,
                      "line": None, "odds": o2, "book": book})
     return rows
+
+
+# ── OddsPapi aggregator (the auto path for PLAYER PROPS) ─────────────────────
+# Free self-serve key at oddspapi.io. One key -> Valorant odds from 350+ books
+# (Thunderpick, GG.BET, Pinnacle, …) INCLUDING player kill props. This is how
+# you get soft-book prop lines without scraping a Cloudflare-walled site.
+ODDSPAPI = "https://api.oddspapi.io/v4"
+OP_SPORT_VALORANT = 61
+# documented market ids; the rest are discovered and reported for mapping
+OP_MARKETS = {"171": ("moneyline", "A"), "172": ("moneyline", "B")}
+
+def fetch_oddspapi(api_key, match, http_get, day_span=2):
+    """Find this match on OddsPapi by team names + date, pull its odds, and
+    normalize what we can. Returns {rows, matched, seen_markets, error}. Never
+    raises. seen_markets lets us map any book's prop market ids precisely once
+    you run it live with a real key."""
+    if not api_key:
+        return {"rows": [], "matched": False, "seen_markets": [], "error": "no OddsPapi key"}
+    import time as _t
+    t1, t2 = match.get("team1"), match.get("team2")
+    ts = match.get("ts") or _t.time() * 1000
+    frm = _t.strftime("%Y-%m-%d", _t.gmtime(ts / 1000 - day_span * 86400))
+    to = _t.strftime("%Y-%m-%d", _t.gmtime(ts / 1000 + day_span * 86400))
+    try:
+        fx = json.loads(http_get("%s/fixtures?apiKey=%s&sportId=%d&from=%s&to=%s&hasOdds=true"
+                                 % (ODDSPAPI, urllib.parse.quote(api_key), OP_SPORT_VALORANT, frm, to)))
+    except Exception as e:
+        return {"rows": [], "matched": False, "seen_markets": [], "error": "fixtures: %s" % e}
+    fixtures = fx if isinstance(fx, list) else (fx.get("fixtures") or fx.get("data") or [])
+    fid, ori = None, "straight"
+    for f in fixtures:
+        p1, p2 = f.get("participant1Name"), f.get("participant2Name")
+        o = match_teams_to_vlr(p1, p2, t1, t2)
+        if o:
+            fid, ori = f.get("fixtureId") or f.get("id"), o
+            break
+    if not fid:
+        return {"rows": [], "matched": False, "seen_markets": [], "error": "no OddsPapi fixture matched"}
+    try:
+        od = json.loads(http_get("%s/odds?apiKey=%s&fixtureId=%s"
+                                 % (ODDSPAPI, urllib.parse.quote(api_key), urllib.parse.quote(str(fid)))))
+    except Exception as e:
+        return {"rows": [], "matched": True, "seen_markets": [], "error": "odds: %s" % e}
+    rows, seen = _oddspapi_normalize(od, ori)
+    return {"rows": rows, "matched": True, "seen_markets": sorted(seen), "error": None}
+
+def _op_price(node):
+    """An OddsPapi outcome node may hold {price} or {players:{'0':{price}}}."""
+    if not isinstance(node, dict):
+        return None
+    if node.get("price"):
+        try:
+            return float(node["price"])
+        except (TypeError, ValueError):
+            return None
+    pl = node.get("players")
+    if isinstance(pl, dict):
+        for v in pl.values():
+            if isinstance(v, dict) and v.get("price"):
+                try:
+                    return float(v["price"])
+                except (TypeError, ValueError):
+                    return None
+    return None
+
+def _oddspapi_normalize(od, ori):
+    """bookmakerOdds -> our rows. Confidently maps the documented match-winner
+    market (171/172); best-effort for player props (outcomes carrying a player
+    name + a line) and over/under totals. Unknown market ids are collected in
+    `seen` so they can be mapped precisely later, never guessed into a bet."""
+    rows, seen = [], set()
+    books = (od.get("bookmakerOdds") or od.get("bookmakers") or {})
+    def side(desig):
+        if desig not in ("A", "B"):
+            return desig
+        if ori == "straight":
+            return desig
+        return "B" if desig == "A" else "A"
+    for book, bd in books.items():
+        markets = (bd.get("markets") if isinstance(bd, dict) else {}) or {}
+        for mid, m in markets.items():
+            seen.add(str(mid))
+            outcomes = (m.get("outcomes") if isinstance(m, dict) else {}) or {}
+            # documented: 171 = match winner team1/team2
+            if str(mid) in OP_MARKETS:
+                mkt, _ = OP_MARKETS[str(mid)]
+                for oid, node in outcomes.items():
+                    price = _op_price(node)
+                    if not price:
+                        continue
+                    sel = "A" if str(oid) in ("171",) else ("B" if str(oid) in ("172",) else None)
+                    if sel is None:
+                        continue
+                    rows.append({"market": "moneyline", "scope": "match", "sel": side(sel),
+                                 "sel_name": sel, "line": None, "odds": price, "book": book})
+                continue
+            # best-effort: player props — an outcome that names a player + line
+            for oid, node in outcomes.items():
+                if not isinstance(node, dict):
+                    continue
+                price = _op_price(node)
+                if not price:
+                    continue
+                player = node.get("playerName") or node.get("player") or (m.get("player") if isinstance(m, dict) else None)
+                line = node.get("handicap") or node.get("line") or (m.get("handicap") if isinstance(m, dict) else None)
+                name = (m.get("name") or "") + " " + (node.get("name") or "")
+                low = name.lower()
+                if player and line is not None and ("kill" in low or "map" not in low):
+                    sidev = "over" if "over" in low or str(oid).lower().endswith("o") else (
+                        "under" if "under" in low or str(oid).lower().endswith("u") else None)
+                    if sidev:
+                        try:
+                            rows.append({"market": "player_kills", "scope": "match",
+                                         "player": str(player), "sel": sidev,
+                                         "sel_name": str(player), "line": float(line),
+                                         "odds": price, "book": book})
+                        except (TypeError, ValueError):
+                            pass
+    return rows, seen
+
+
+# ── generic "paste a URL, I fetch & parse it" ───────────────────────────────
+def scan_url(url, http_get, team_names, paste_parser):
+    """Fetch a URL server-side and try to read odds from it:
+      - JSON in our schema (a list of rows, or {markets:[...]})  -> used directly
+      - JSON in OddsPapi's /odds shape                            -> normalized
+      - HTML with server-rendered odds text                      -> paste_parser
+    Returns {rows, kind, note}. Cloudflare/JS-only pages are reported clearly
+    instead of silently returning nothing."""
+    try:
+        txt = http_get(url)
+    except Exception as e:
+        msg = str(e)
+        if "403" in msg or "503" in msg or "cloudflare" in msg.lower():
+            return {"rows": [], "kind": "blocked",
+                    "note": "that site blocked the server (Cloudflare / login wall) — no site "
+                            "lets a server read its odds page directly. Use the paste box, or an "
+                            "OddsPapi key for auto odds (it aggregates that book for you)."}
+        return {"rows": [], "kind": "error", "note": "couldn't fetch that URL: %s" % msg}
+    head = txt[:2000].lower()
+    if "just a moment" in head or "cf-chl" in head or "enable javascript" in head:
+        return {"rows": [], "kind": "blocked",
+                "note": "that page is behind Cloudflare / needs a login or JavaScript — a "
+                        "server can't read it. Use the paste box (copy the page text) instead, "
+                        "or use an OddsPapi key for auto odds."}
+    stripped = txt.strip()
+    if stripped[:1] in ("{", "["):
+        try:
+            j = json.loads(stripped)
+        except Exception:
+            j = None
+        if j is not None:
+            cand = j.get("markets") if isinstance(j, dict) else j
+            if isinstance(cand, list) and cand and isinstance(cand[0], dict) and cand[0].get("odds"):
+                out = []
+                for r in cand:
+                    if r.get("odds"):
+                        out.append({"market": r.get("market") or "moneyline",
+                                    "scope": r.get("scope") or "match", "sel": r.get("sel") or "A",
+                                    "sel_name": r.get("sel_name") or "", "player": r.get("player"),
+                                    "line": r.get("line"), "odds": float(r["odds"]),
+                                    "book": r.get("book") or "url"})
+                return {"rows": out, "kind": "json-schema", "note": "read %d odds rows from JSON" % len(out)}
+            if isinstance(j, dict) and j.get("bookmakerOdds"):
+                rows, seen = _oddspapi_normalize(j, "straight")
+                return {"rows": rows, "kind": "json-oddspapi",
+                        "note": "read %d rows (OddsPapi shape); market ids: %s" % (len(rows), ",".join(sorted(seen))[:120])}
+        return {"rows": [], "kind": "json-unknown",
+                "note": "that JSON isn't in a shape I recognize. Point the URL at an OddsPapi "
+                        "/odds endpoint, or an endpoint returning [{market,scope,sel,line,odds,book}]."}
+    # HTML: strip tags and run the deterministic paste parser
+    import re as _re
+    text = _re.sub(r"<[^>]+>", " ", txt)
+    parsed = paste_parser(text, team_names, book="url")
+    n = len(parsed.get("rows") or [])
+    return {"rows": parsed.get("rows") or [], "kind": "html",
+            "note": ("read %d odds rows from the page text" % n) if n else
+                    "no odds found in that page's text — it may load odds via JavaScript; use paste/OddsPapi instead"}

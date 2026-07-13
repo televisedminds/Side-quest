@@ -581,65 +581,251 @@ def profile_summary(prof):
                            for m, v in prof["per_map"].items()}}
 
 
-# ── player-prop probability (v6 engine, Python port for the autopilot) ─────
-def prop_p(rows, map_sel, agent_sel, line, field="kills"):
-    """Mirror of the frontend's computeProp: exact-line hit rates, most-specific
-    tier first, Laplace smoothing toward wider tiers, 85/15 recency blend.
-    (No opponent-strength/pace nudges here — the autopilot gates on the Wilson
-    lower bound instead, which is stricter.)"""
-    if not rows or line is None:
-        return None
-    def nrmS(s):
-        return (s or "").lower().strip()
-    def stat(r):
-        v = r.get(field)
-        return v if v is not None else r.get("kills")
-    def tier(lst):
-        n = len(lst)
-        if not n:
-            return {"n": 0, "hits": 0, "rate": None}
-        hits = sum(1 for r in lst if (stat(r) or 0) > line)
-        return {"n": n, "hits": hits, "rate": hits / n}
-    # agent in use: majority of last 3 maps, falling back to most frequent
+def apply_live_state(model, decided, current=None):
+    """Re-price a computed match model given the CURRENT live state, so live
+    (softer) odds can be judged against the real remaining picture.
+
+    decided: list of {"map": name, "winner": 0|1}  (completed maps; 0 = team A)
+    current: optional {"map": name, "a_rounds": int, "b_rounds": int,
+                       "a_on_attack": bool}  (the in-progress map)
+
+    Returns a shallow-updated copy: series markets re-run from the current map
+    score via series_probs_from, and the in-progress map's own markets re-run
+    from its round score via map_dp_from_state. Everything traces to real data;
+    nothing about the pre-match model's per-map strengths is invented."""
+    import copy
+    m = copy.deepcopy(model)
+    best_of = m.get("best_of") or 3
+    per_map = m.get("per_map") or {}
+    a_won = sum(1 for d in decided if d.get("winner") == 0)
+    b_won = sum(1 for d in decided if d.get("winner") == 1)
+    decided_names = {(d.get("map") or "").lower() for d in decided}
+
+    # remaining maps, in play order, using the model's own ordering
+    remaining = [mm for mm in (m.get("maps_order") or [])
+                 if (mm or "").lower() not in decided_names]
+    if current and current.get("map"):
+        # the in-progress map leads the remaining list
+        remaining = [current["map"]] + [r for r in remaining
+                                        if (r or "").lower() != (current["map"] or "").lower()]
+
+    # current-map conditional win prob (else the pre-match p_win)
+    p_maps = []
+    cur_dp = None
+    for i, mm in enumerate(remaining):
+        pm = per_map.get(mm)
+        if i == 0 and current and pm:
+            cur_dp = map_dp_from_state(pm["p_att"], pm["p_def"],
+                                       current.get("a_rounds", 0), current.get("b_rounds", 0),
+                                       bool(current.get("a_on_attack", True)))
+            p_maps.append(cur_dp["p_win"])
+        elif pm:
+            p_maps.append(pm["p_win"])
+        else:
+            p_maps.append(0.5)
+
+    series = series_probs_from(a_won, b_won, p_maps, best_of)
+    need = best_of // 2 + 1
+    handicap = {}
+    if best_of == 3:
+        handicap = {"A:-1.5": series["cs"].get("2-0", 0.0), "B:-1.5": series["cs"].get("0-2", 0.0),
+                    "A:+1.5": 1 - series["cs"].get("0-2", 0.0), "B:+1.5": 1 - series["cs"].get("2-0", 0.0)}
+    m["series"] = {"p_match": series["p_match"], "cs": series["cs"],
+                   "maps_pmf": {str(k): v for k, v in series["maps_pmf"].items()},
+                   "handicap": handicap,
+                   "total_maps": {"o2.5": (1 - series["maps_pmf"].get(2, 0.0)) if best_of == 3 else None,
+                                  "o3.5": (series["maps_pmf"].get(4, 0.0) + series["maps_pmf"].get(5, 0.0)) if best_of == 5 else None,
+                                  "o4.5": series["maps_pmf"].get(5, 0.0) if best_of == 5 else None}}
+    # rewrite the in-progress map's own markets from the live round score
+    if cur_dp and current.get("map") in per_map:
+        pm = per_map[current["map"]]
+        pm["p_win"] = cur_dp["p_win"]; pm["p_ot"] = cur_dp["p_ot"]; pm["exp_rounds"] = cur_dp["exp_rounds"]
+        pm["round_totals"] = {str(l): round(pmf_over(cur_dp["rounds_pmf"], l), 4) for l in ROUND_TOTAL_LINES}
+        pm["round_hcap"] = {str(l): round(pmf_over(cur_dp["margin_pmf"], -l), 4) for l in ROUND_HCAP_LINES}
+        pm["team_rounds"] = {str(l): round(pmf_over(cur_dp["a_rounds_pmf"], l), 4) for l in TEAM_ROUNDS_LINES}
+        pm["team_rounds_b"] = {str(l): round(pmf_over(cur_dp["b_rounds_pmf"], l), 4) for l in TEAM_ROUNDS_LINES}
+        pm["live"] = True
+    m["live"] = {"decided": decided, "current": current, "score": [a_won, b_won],
+                 "remaining": remaining}
+    m["maps_order"] = [d["map"] for d in decided] + remaining
+    return m
+
+
+# ── player-prop model (v6 engine — faithful Python port of the frontend) ────
+# Ported line-for-line from public/index.html computeProp/calcConf so the
+# autopilot's kill-prop signals are IDENTICAL to the manual checker. Every
+# number traces to real box-score rows. Opponent-strength (±8pp) and pace
+# (±6pp) nudges are applied exactly as the UI does, and both are optional so
+# the core is testable in isolation against the JS.
+
+def _nrmS(s):
+    return (s or "").lower().strip()
+
+def _tier_stats(lst, line, field):
+    n = len(lst)
+    if not n:
+        return {"n": 0, "hits": 0, "rate": None, "avg": None}
+    vals = [(r.get(field) if r.get(field) is not None else r.get("kills")) or 0 for r in lst]
+    hits = sum(1 for v in vals if v > line)
+    return {"n": n, "hits": hits, "rate": hits / n, "avg": sum(vals) / n}
+
+def recency_agent(rows):
     srt = sorted(rows, key=lambda r: -(r.get("ts") or 0))
-    counts = {}
+    c = {}
     for r in srt[:3]:
         if r.get("agent"):
-            counts[r["agent"]] = counts.get(r["agent"], 0) + 1
-    rec = max(counts, key=counts.get) if counts else None
-    overall_counts = {}
+            c[r["agent"]] = c.get(r["agent"], 0) + 1
+    rec = max(c, key=c.get) if c else None
+    return rec or most_frequent_agent(rows)
+
+def most_frequent_agent(rows):
+    c = {}
     for r in rows:
         if r.get("agent"):
-            overall_counts[r["agent"]] = overall_counts.get(r["agent"], 0) + 1
-    most = max(overall_counts, key=overall_counts.get) if overall_counts else None
-    agent_use = agent_sel if (agent_sel and agent_sel != "(auto)") else (rec or most)
+            c[r["agent"]] = c.get(r["agent"], 0) + 1
+    return max(c, key=c.get) if c else None
 
-    all_t = tier(rows)
-    a_rows = [r for r in rows if agent_use and nrmS(r.get("agent")) == nrmS(agent_use)]
-    A = tier(a_rows)
-    m_rows = [r for r in rows if map_sel and nrmS(r.get("map")) == nrmS(map_sel)]
-    M = tier(m_rows)
-    c_rows = [r for r in a_rows if map_sel and nrmS(r.get("map")) == nrmS(map_sel)]
-    C = tier(c_rows)
+# opponent strength learned from the logs (mirror of the JS buildStrengthTable)
+_TIER_PTS = {"EWC": 3, "VCT": 3, "CHL": 1.6, "GC": 1.2, "OTH": 1}
+
+def build_strength_table(logs):
+    """logs: iterable of {'team': str, 'rows': [row,...]} (one per player).
+    Scores every team that appears 0..100 from win rate (60%) + stage tier
+    (40%); needs >=4 maps to rate. Identical method to the UI."""
+    T, seen = {}, {}
+    def ensure(n):
+        return T.setdefault(n, {"mw": 0, "ml": 0, "tier": 0.0, "tn": 0})
+    for L in logs:
+        my = L.get("team") or ""
+        for r in L.get("rows") or []:
+            if not r.get("opponent") or r.get("won") is None:
+                continue
+            key = "%s|%s|%s" % (r.get("match_id"), r.get("map"), my)
+            if key in seen:
+                continue
+            seen[key] = 1
+            me, opp = ensure(my), ensure(r["opponent"])
+            if r["won"]:
+                me["mw"] += 1; opp["ml"] += 1
+            else:
+                me["ml"] += 1; opp["mw"] += 1
+            tp = _TIER_PTS.get(classify_tier(r.get("event")), 1)
+            me["tier"] += tp; me["tn"] += 1
+            opp["tier"] += tp; opp["tn"] += 1
+    scored = {}
+    for n, t in T.items():
+        games = t["mw"] + t["ml"]
+        if games < 4:
+            scored[n] = {"score": None, "games": games}
+            continue
+        wr = t["mw"] / games
+        tier_avg = t["tier"] / t["tn"] if t["tn"] else 1
+        tier_norm = max(0.0, min(1.0, (tier_avg - 1) / 2))
+        scored[n] = {"score": round(100 * (0.6 * wr + 0.4 * tier_norm)), "games": games, "wr": wr}
+    return scored
+
+def opponent_rating(table, name):
+    if not name or not table:
+        return None
+    if table.get(name) and table[name].get("score") is not None:
+        return {"name": name, "score": table[name]["score"], "games": table[name]["games"]}
+    lk, best = _nrmS(name), None
+    for n, v in table.items():
+        if v.get("score") is None:
+            continue
+        nn = _nrmS(n)
+        if nn == lk or lk in nn or nn in lk:
+            if best is None or v["games"] > best["games"]:
+                best = {"name": n, "score": v["score"], "games": v["games"]}
+    return best
+
+def strength_split(rows, line, field, table):
+    def rate(opp):
+        if not opp:
+            return None
+        if table.get(opp) and table[opp].get("score") is not None:
+            return table[opp]["score"]
+        lk, best, bg = _nrmS(opp), None, -1
+        for n, v in table.items():
+            if v.get("score") is None:
+                continue
+            nn = _nrmS(n)
+            if (nn == lk or lk in nn or nn in lk) and v["games"] > bg:
+                bg, best = v["games"], v["score"]
+        return best
+    strong, weak = [], []
+    for r in rows:
+        sc = rate(r.get("opponent"))
+        if sc is None:
+            continue
+        (strong if sc >= 55 else weak).append(r)
+    def agg(a):
+        return _tier_stats(a, line, field) if a else None
+    return {"strong": agg(strong), "weak": agg(weak)}
+
+def prop_p(rows, map_sel, agent_sel, line, field="kills",
+           opp_name=None, exp_rounds=None, strength_table=None):
+    """The v6 hit-rate model. Returns model %, confidence, effective sample, the
+    agent used, tier breakdown, and the receipts for any strength/pace nudge —
+    everything the signal needs to show its data backing."""
+    if not rows or line is None:
+        return None
+    agent_use = agent_sel if (agent_sel and agent_sel != "(auto)") else recency_agent(rows)
+    srt = sorted(rows, key=lambda r: -(r.get("ts") or 0))
+
+    all_t = _tier_stats(rows, line, field)
+    a_rows = [r for r in rows if agent_use and _nrmS(r.get("agent")) == _nrmS(agent_use)]
+    A = _tier_stats(a_rows, line, field)
+    m_rows = [r for r in rows if map_sel and _nrmS(r.get("map")) == _nrmS(map_sel)]
+    M = _tier_stats(m_rows, line, field)
+    c_rows = [r for r in a_rows if map_sel and _nrmS(r.get("map")) == _nrmS(map_sel)]
+    C = _tier_stats(c_rows, line, field)
     pO = (all_t["hits"] + 1) / (all_t["n"] + 2)
     pA = (A["hits"] + 4 * pO) / (A["n"] + 4) if A["n"] else pO
     pM = (M["hits"] + 4 * pO) / (M["n"] + 4) if M["n"] else None
     pC = (C["hits"] + 3 * pA) / (C["n"] + 3) if C["n"] else None
     if C["n"] > 0:
-        p, effN = pC, C["n"]
+        p, effN, basis = pC, C["n"], "map+agent combo (%d maps)" % C["n"]
     elif map_sel and M["n"] > 0 and A["n"] > 0:
-        p, effN = 0.6 * pA + 0.4 * pM, min(A["n"], M["n"])
+        p, effN, basis = 0.6 * pA + 0.4 * pM, min(A["n"], M["n"]), "agent(60%)+map(40%) blend"
     elif A["n"] > 0:
-        p, effN = pA, A["n"]
+        p, effN, basis = pA, A["n"], "agent-wide (%d maps)" % A["n"]
     elif pM is not None:
-        p, effN = pM, M["n"]
+        p, effN, basis = pM, M["n"], "map-wide (%d maps)" % M["n"]
     else:
-        p, effN = pO, all_t["n"]
-    last5 = tier(srt[:5])
+        p, effN, basis = pO, all_t["n"], "overall form"
+    last5 = _tier_stats(srt[:5], line, field)
     p5 = (last5["hits"] + 1) / (last5["n"] + 2)
     p = 0.85 * p + 0.15 * p5
+
+    # opponent-strength nudge (capped ±8pp) — identical to the UI
+    str_adj = None
+    if opp_name and strength_table:
+        rate2 = opponent_rating(strength_table, opp_name)
+        split = strength_split(rows, line, field, strength_table)
+        if rate2 and rate2.get("score") is not None and split["strong"] and split["weak"] \
+                and split["strong"]["n"] >= 4 and split["weak"]["n"] >= 4:
+            facing = split["strong"] if rate2["score"] >= 55 else split["weak"]
+            if facing and facing["rate"] is not None:
+                target = (facing["hits"] + 1) / (facing["n"] + 2)
+                shift = max(-0.08, min(0.08, (target - p) * 0.5))
+                p += shift
+                str_adj = {"opp": rate2["name"], "score": rate2["score"],
+                           "facing": "strong" if rate2["score"] >= 55 else "weak",
+                           "shift_pp": round(shift * 100, 1)}
+    # pace nudge (capped ±6pp)
+    pace_adj = None
+    if exp_rounds:
+        hr = [r["rounds"] for r in rows if r.get("rounds")]
+        if len(hr) >= 5:
+            hist = sum(hr) / len(hr)
+            shift = max(-0.06, min(0.06, 0.5 * (exp_rounds / hist - 1)))
+            if abs(shift) >= 0.005:
+                p += shift
+                pace_adj = {"exp_rounds": round(exp_rounds, 1), "hist_rounds": round(hist, 1),
+                            "shift_pp": round(shift * 100, 1)}
     p = min(0.97, max(0.03, p))
-    # confidence: same shape as the frontend grader
+
     share = (A["n"] / all_t["n"]) if all_t["n"] else 0
     if map_sel:
         if C["n"] >= 6:
@@ -659,8 +845,120 @@ def prop_p(rows, map_sel, agent_sel, line, field="kills"):
             conf = "LOW"
         else:
             conf = "VERY LOW"
-    return {"p": p, "conf": conf, "effN": effN, "agent_use": agent_use,
-            "tiers": {"all": all_t, "A": A, "M": M, "C": C}}
+    return {"p": p, "conf": conf, "effN": effN, "agent_use": agent_use, "basis": basis,
+            "tiers": {"all": all_t, "A": A, "M": M, "C": C},
+            "str_adj": str_adj, "pace_adj": pace_adj,
+            "min_over": (1 / p) * 1.03, "min_under": (1 / (1 - p)) * 1.03}
+
+
+def prop_robust_ev(side, p, effN, dec_odds):
+    """EV using the Wilson lower bound on the model % (shrunk by the decisive
+    sample) — the 'solid' check: if the edge only exists at the point estimate,
+    thin data may be faking it. Mirrors the UI's robustEV."""
+    if p is None or not dec_odds:
+        return None
+    q = p if side == "OVER" else 1 - p
+    q_lo = wilson_lo(q, effN or 1)
+    return None if q_lo is None else calc_ev(q_lo, dec_odds)
+
+
+# ── live: dynamic programs conditioned on the current state ─────────────────
+def series_probs_from(a_won, b_won, p_maps_remaining, best_of=3):
+    """Series probabilities given maps already decided (a_won-b_won), simulating
+    only the remaining maps. p_maps_remaining[i] = P(A wins the i-th REMAINING
+    map). Same shape as series_probs."""
+    need = best_of // 2 + 1
+    if a_won >= need or b_won >= need:            # already over
+        done = "%d-%d" % (a_won, b_won)
+        return {"p_match": 1.0 if a_won >= need else 0.0, "cs": {done: 1.0},
+                "maps_pmf": {a_won + b_won: 1.0}}
+    cs, states = {}, {(a_won, b_won): 1.0}
+    i = 0
+    while states:
+        nxt = {}
+        p = p_maps_remaining[i] if i < len(p_maps_remaining) else (
+            p_maps_remaining[-1] if p_maps_remaining else 0.5)
+        for (a, b), pr in states.items():
+            for won, q in ((1, p), (0, 1 - p)):
+                na, nb = a + won, b + (1 - won)
+                if na == need or nb == need:
+                    cs["%d-%d" % (na, nb)] = cs.get("%d-%d" % (na, nb), 0.0) + pr * q
+                else:
+                    nxt[(na, nb)] = nxt.get((na, nb), 0.0) + pr * q
+        states = nxt
+        i += 1
+    p_match = sum(v for k, v in cs.items() if int(k.split("-")[0]) == need)
+    maps_pmf = {}
+    for k, v in cs.items():
+        n = sum(int(x) for x in k.split("-"))
+        maps_pmf[n] = maps_pmf.get(n, 0.0) + v
+    return {"p_match": p_match, "cs": cs, "maps_pmf": maps_pmf}
+
+
+def map_dp_from_state(p_att, p_def, a_rounds, b_rounds, a_on_attack_now):
+    """Remaining-map DP conditioned on the current round score. a_on_attack_now:
+    is team A on attack for the NEXT round? First to 13, halves swap at 12,
+    12-12 -> OT pairs. Returns the same pmfs as map_dp but for the FINAL totals
+    given where the map already stands. Used for live in-progress maps."""
+    a_rounds, b_rounds = int(a_rounds), int(b_rounds)
+    if a_rounds >= 13 or b_rounds >= 13:
+        m = a_rounds - b_rounds
+        return {"p_win": 1.0 if a_rounds > b_rounds else 0.0, "p_ot": 0.0,
+                "rounds_pmf": {a_rounds + b_rounds: 1.0}, "margin_pmf": {m: 1.0},
+                "a_rounds_pmf": {a_rounds: 1.0}, "b_rounds_pmf": {b_rounds: 1.0},
+                "exp_rounds": a_rounds + b_rounds}
+    states = {(a_rounds, b_rounds): 1.0}
+    absorbed = []
+    played = a_rounds + b_rounds
+    # exactly the regulation rounds left (24 total); at 12-12 this is 0 -> straight
+    # to OT, never a bogus 25th round resolving 13-12
+    for step in range(0, 24 - played):
+        rnd = played + step + 1
+        if not states:
+            break
+        a_att = a_on_attack_now if rnd <= 12 else (not a_on_attack_now)
+        pr_win = p_att if a_att else p_def
+        nxt = {}
+        for (a, b), pr in states.items():
+            wa, wb = pr * pr_win, pr * (1 - pr_win)
+            if a + 1 == 13:
+                absorbed.append((wa, a + 1, b))
+            else:
+                nxt[(a + 1, b)] = nxt.get((a + 1, b), 0.0) + wa
+            if b + 1 == 13:
+                absorbed.append((wb, a, b + 1))
+            else:
+                nxt[(a, b + 1)] = nxt.get((a, b + 1), 0.0) + wb
+        states = nxt
+    p_ot = states.get((12, 12), 0.0)
+    p_win = sum(pr for pr, a, b in absorbed if a == 13)
+    rounds_pmf, margin_pmf, a_pmf, b_pmf = {}, {}, {}, {}
+    for pr, a, b in absorbed:
+        rounds_pmf[a + b] = rounds_pmf.get(a + b, 0.0) + pr
+        margin_pmf[a - b] = margin_pmf.get(a - b, 0.0) + pr
+        a_pmf[a] = a_pmf.get(a, 0.0) + pr
+        b_pmf[b] = b_pmf.get(b, 0.0) + pr
+    if p_ot > 0:
+        paw, pbw = p_att * p_def, (1 - p_att) * (1 - p_def)
+        psplit = max(0.0, 1 - paw - pbw)
+        pa_ot = paw / (paw + pbw) if (paw + pbw) > 0 else 0.5
+        ends = [(psplit ** (k - 1)) * (paw + pbw) for k in range(1, OT_PAIR_CAP + 1)]
+        z = sum(ends) or 1.0
+        for k, ep in enumerate(ends, start=1):
+            share = p_ot * ep / z
+            total = 24 + 2 * k
+            rounds_pmf[total] = rounds_pmf.get(total, 0.0) + share
+            margin_pmf[2] = margin_pmf.get(2, 0.0) + share * pa_ot
+            margin_pmf[-2] = margin_pmf.get(-2, 0.0) + share * (1 - pa_ot)
+            aw, al = 12 + (k - 1) + 2, 12 + (k - 1)
+            a_pmf[aw] = a_pmf.get(aw, 0.0) + share * pa_ot
+            a_pmf[al] = a_pmf.get(al, 0.0) + share * (1 - pa_ot)
+            b_pmf[al] = b_pmf.get(al, 0.0) + share * pa_ot
+            b_pmf[aw] = b_pmf.get(aw, 0.0) + share * (1 - pa_ot)
+        p_win += p_ot * pa_ot
+    return {"p_win": p_win, "p_ot": p_ot, "rounds_pmf": rounds_pmf,
+            "margin_pmf": margin_pmf, "a_rounds_pmf": a_pmf, "b_rounds_pmf": b_pmf,
+            "exp_rounds": sum(t * pv for t, pv in rounds_pmf.items())}
 
 
 def wilson_lo(p, n, z=0.84):

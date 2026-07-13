@@ -11,7 +11,7 @@
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="manifest" href="/manifest.json">
-<title>VALEV v8.1 — Valorant EV engine (local)</title>
+<title>VALEV v8.2 — Valorant EV engine (local)</title>
 <style>
 :root{
   --bg:#0a0d15; --panel:#0e1320; --card:#121927; --card2:#0d1220;
@@ -314,7 +314,7 @@ pre.health{font:10px/1.6 var(--mono);color:var(--muted);background:var(--card2);
 <div class="wrap">
   <div class="hdr">
     <span class="logo"><i>●</i> VALEV</span>
-    <span class="vbadge">v8.1 · LOCAL ENGINE</span>
+    <span class="vbadge">v8.2 · LOCAL ENGINE</span>
     <span class="dot" id="dot" title="engine status"></span>
     <span class="stamp" id="stamp"></span>
     <span class="hspace"></span>
@@ -1391,9 +1391,9 @@ function renderAllInner(){
   }else{renderLookup(m);}}
 
 /* ═══════════════ v8 — MATCH / MAP MARKETS ═══════════════ */
-var MM={busy:false,err:null,model:null,matchId:null,odds:null,in:{},lock:[],open:{match:true}};
+var MM={busy:false,err:null,model:null,matchId:null,odds:null,in:{},lock:[],open:{match:true},live:false};
 var AUTO={busy:false,err:null,data:null,at:0,msg:""};
-function mmReset(mid){if(MM.matchId!==mid){MM.model=null;MM.err=null;MM.odds=null;MM.in={};MM.lock=[];MM.open={match:true};MM.matchId=mid;}}
+function mmReset(mid){if(MM.matchId!==mid){MM.model=null;MM.err=null;MM.odds=null;MM.in={};MM.lock=[];MM.open={match:true};MM.live=false;MM.matchId=mid;}}
 async function loadMatchOdds(){
   try{MM.odds=await api("/api/odds?match="+encodeURIComponent(S.matchId));}catch(_){MM.odds=null;}}
 async function loadMatchModel(){
@@ -1401,7 +1401,7 @@ async function loadMatchModel(){
   MM.busy=true;MM.err=null;renderAll();
   try{
     var locks=(MM.lock||[]).filter(Boolean);
-    var url="/api/match/model?id="+encodeURIComponent(S.matchId)+(locks.length?("&maps="+encodeURIComponent(locks.join(","))):"");
+    var url="/api/match/model?id="+encodeURIComponent(S.matchId)+(locks.length?("&maps="+encodeURIComponent(locks.join(","))):"")+(MM.live?"&live=1":"");
     MM.model=await api(url);
     MM.matchId=S.matchId;
     await loadMatchOdds();
@@ -1598,12 +1598,19 @@ function matchModelHTML(){
     '</div>';
   // team profiles
   html+='<div class="evgrid">'+teamRoundCardHTML((M.profiles||[])[0])+teamRoundCardHTML((M.profiles||[])[1])+'</div>';
+  // LIVE toggle + banner
+  var liveScore=M.live&&M.live.score;
+  html+='<div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap">'+
+    '<button class="'+(MM.live?"use-btn":"mini-btn")+'" id="mm-live">'+(MM.live?"● LIVE mode ON":"○ analyse LIVE (from current score)")+'</button>'+
+    (M.live?'<span class="note" style="color:var(--red)">priced from live state: <b>'+liveScore[0]+'–'+liveScore[1]+'</b>'+
+      (M.live.current?' · '+esc(M.live.current.map)+' '+M.live.current.a_rounds+'–'+M.live.current.b_rounds+' in progress':'')+
+      ' · softer odds, verify fast</span>':'')+'</div>';
   // headline
   var pA=M.series.p_match;
-  html+='<div class="bestbet" style="margin-bottom:10px"><div><span class="lbl">MODEL — match winner ('+esc(M.conf)+' trust)</span><br>'+
+  html+='<div class="bestbet" style="margin-bottom:10px'+(M.live?';border-color:#ff335566':'')+'"><div><span class="lbl">MODEL — match winner ('+esc(M.conf)+' trust'+(M.live?' · LIVE':'')+')</span><br>'+
     '<b style="font-size:15px">'+esc(t[0])+' '+pctS(pA,1)+'</b> (fair '+(1/pA).toFixed(2)+') · '+
     '<b style="font-size:15px">'+esc(t[1])+' '+pctS(1-pA,1)+'</b> (fair '+(1/(1-pA)).toFixed(2)+')'+
-    '<div class="thr">bo'+M.best_of+' · maps '+(M.locked_maps?'locked: ':'predicted: ')+esc((M.maps_order||[]).slice(0,M.best_of).join(" → "))+
+    '<div class="thr">bo'+M.best_of+' · maps '+(M.live?'':(M.locked_maps?'locked: ':'predicted: '))+esc((M.maps_order||[]).slice(0,M.best_of).join(" → "))+
     (M.match&&M.match.veto_note?'<br>veto: '+esc(M.match.veto_note):'')+'</div></div></div>';
   // veto lock selects
   var pool=Object.keys(M.per_map||{});
@@ -1645,6 +1652,7 @@ function matchModelHTML(){
 function bindMatchModel(){
   var go=$("mm-go");if(go)go.onclick=loadMatchModel;
   var rl=$("mm-relock");if(rl)rl.onclick=function(){MM.model=null;loadMatchModel();};
+  var lv=$("mm-live");if(lv)lv.onclick=function(){MM.live=!MM.live;MM.model=null;loadMatchModel();};
   document.querySelectorAll("[data-mmlock]").forEach(function(sel){
     sel.onchange=function(){MM.lock[+sel.dataset.mmlock]=sel.value;};});
   document.querySelectorAll("[data-mmgrp]").forEach(function(b){
@@ -1724,12 +1732,21 @@ function renderAuto(m){
     '<div><div class="lbl">auto odds sources</div><div style="display:flex;gap:10px;flex-wrap:wrap;padding-top:6px">'+
       '<label style="font-size:11px"><input type="checkbox" id="ap-pin" style="width:auto"'+(cfg.use_pinnacle!==false?" checked":"")+'> Pinnacle</label>'+
       '<label style="font-size:11px"><input type="checkbox" id="ap-vlr" style="width:auto"'+(cfg.use_vlr_odds!==false?" checked":"")+'> vlr books</label></div></div></div>';
+  html+='<div class="g3">'+
+    '<div><div class="lbl">player KILL props (your strong analysis)</div><div style="display:flex;gap:10px;flex-wrap:wrap;padding-top:6px">'+
+      '<label style="font-size:11px"><input type="checkbox" id="ap-props" style="width:auto"'+(cfg.include_props!==false?" checked":"")+'> price props</label>'+
+      '<label style="font-size:11px"><input type="checkbox" id="ap-ptg" style="width:auto"'+(cfg.prop_targets!==false?" checked":"")+'> target prices</label></div></div>'+
+    '<div><div class="lbl">max stake per bet (% bankroll)</div><select id="ap-cap">'+[2,3,5,10].map(function(x){return '<option'+((cfg.max_stake_pct||5)===x?" selected":"")+'>'+x+'</option>';}).join("")+'</select></div>'+
+    '<div><div class="lbl">¼-Kelly fraction</div><select id="ap-kf">'+[[0.1,"10%"],[0.25,"25%"],[0.5,"50%"]].map(function(x){return '<option value="'+x[0]+'"'+((cfg.kelly_frac||0.25)===x[0]?" selected":"")+'>'+x[1]+'</option>';}).join("")+'</select></div></div>';
+  html+='<div class="g2">'+
+    '<div><div class="lbl">OddsPapi key — auto KILL-prop odds from 350+ books (free at oddspapi.io)</div><input id="ap-op" placeholder="paste your OddsPapi apiKey" value="'+esc((cfg.providers||{}).oddspapi_key||"")+'"></div>'+
+    '<div><div class="lbl">Odds API — custom JSON URL (optional, {team1}/{team2}/{id}/{date})</div><input id="ap-cu" placeholder="https://your-endpoint/odds?m={team1}-vs-{team2}" value="'+esc((cfg.providers||{}).custom_url||"")+'"></div></div>';
   html+='<div class="g2">'+
     '<div><div class="lbl">Telegram bot token (via @BotFather)</div><input id="ap-tgt" placeholder="123456:ABC…" value="'+esc((cfg.notify||{}).telegram_token||"")+'"></div>'+
-    '<div><div class="lbl">Telegram chat id</div><input id="ap-tgc" placeholder="e.g. 123456789" value="'+esc((cfg.notify||{}).telegram_chat||"")+'"></div></div>';
+    '<div><div class="lbl">Telegram chat id (via @userinfobot)</div><input id="ap-tgc" placeholder="e.g. 123456789" value="'+esc((cfg.notify||{}).telegram_chat||"")+'"></div></div>';
   html+='<div class="g2">'+
     '<div><div class="lbl">Discord webhook URL</div><input id="ap-dc" placeholder="https://discord.com/api/webhooks/…" value="'+esc((cfg.notify||{}).discord_url||"")+'"></div>'+
-    '<div><div class="lbl">Odds API — custom JSON URL (optional, {team1}/{team2}/{id}/{date})</div><input id="ap-cu" placeholder="https://your-endpoint/odds?m={team1}-vs-{team2}" value="'+esc((cfg.providers||{}).custom_url||"")+'"></div></div>';
+    '<div></div></div>';
   html+='<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px">'+
     '<button class="use-btn" id="ap-save">save settings</button>'+
     '<button class="mini-btn" id="ap-scan"'+(d.busy?" disabled":"")+'>'+(d.busy?"scanning…":"⚡ scan now")+'</button>'+
@@ -1745,9 +1762,12 @@ function renderAuto(m){
     q.forEach(function(r,i){
       var stake=Math.round((r.kelly||0)*bankNow());
       var pShow=pctS(r.model_p,0)+(r.used_p!=null&&Math.abs(r.used_p-r.model_p)>0.005?'→'+pctS(r.used_p,0):'');
+      var isProp=r.market==="player_kills";
+      var mktCell=isProp?'<span style="color:#c4b5fd;font-weight:800">🔫 KILLS</span>':(esc(r.market)+(r.scope!=="match"?" · "+esc(r.scope):""));
       html+='<tr><td style="color:var(--white)">'+esc(r.match)+'<br><span style="color:var(--dim);font-size:9px">'+esc(r.event||"")+' · '+(r.ts?fmtDT(r.ts):"")+'</span></td>'+
-        '<td>'+esc(r.market)+(r.scope!=="match"?" · "+esc(r.scope):"")+(r.note?'<br><span style="color:var(--amber);font-size:9px">'+esc(r.note)+'</span>':'')+'</td>'+
-        '<td style="color:var(--white);font-weight:700">'+esc(r.sel_label)+(r.line!=null?" "+(r.line>0?"+":"")+r.line:"")+'</td>'+
+        '<td>'+mktCell+(r.note?'<br><span style="color:var(--amber);font-size:9px">'+esc(r.note)+'</span>':'')+'</td>'+
+        '<td style="color:var(--white);font-weight:700">'+esc(r.sel_label)+(r.line!=null?" "+(r.line>0&&!isProp?"+":"")+r.line:"")+
+          (r.robust_ev!=null?'<br><span style="color:var(--dim);font-size:9px">solid ✓ (Wilson '+evS(r.robust_ev)+')</span>':'')+'</td>'+
         '<td>'+(+r.odds).toFixed(2)+'<br><span style="color:var(--dim);font-size:9px">'+esc(r.book||"")+'</span></td>'+
         '<td>'+pShow+'</td>'+
         '<td style="color:var(--dim)">'+(r.book_fair!=null?pctS(r.book_fair,0):"—")+'</td>'+
@@ -1756,6 +1776,20 @@ function renderAuto(m){
         '<td>'+fmtMoney(stake)+'</td>'+
         '<td><button class="stbtn" data-apopen="'+esc(r.match_id)+'">open</button> <button class="stbtn w" data-aplog="'+i+'">log</button></td></tr>';});
     html+='</table></div>';}
+  // target-price heads-ups (players with no odds yet) — data-backed, what to look for
+  var tgts=[];(st.matches||[]).forEach(function(mm){(mm.prop_targets||[]).forEach(function(t){t._m=mm;tgts.push(t);});});
+  if(tgts.length){
+    html+='<div class="sect" style="margin-top:12px">🔫 KILL-PROP TARGET PRICES <span class="note">— model only; the odds to look for at your book (no prop odds loaded)</span></div>';
+    html+='<div style="overflow-x:auto"><table class="btable"><tr><th>match</th><th>player</th><th>proj</th><th>OVER</th><th>UNDER</th><th>trust</th><th>agent</th></tr>';
+    tgts.slice(0,30).forEach(function(t){
+      html+='<tr><td style="color:var(--dim);font-size:10px">'+esc(t.match)+'</td>'+
+        '<td style="color:var(--white);font-weight:700">'+esc(t.player)+'</td>'+
+        '<td>'+t.proj+' k</td>'+
+        '<td>'+t.line+' <span style="color:var(--green)">'+pctS(t.over_p,0)+'</span> <span style="color:var(--dim)">≥'+t.min_over.toFixed(2)+'</span></td>'+
+        '<td>'+t.line+' <span style="color:#ff8899">'+pctS(t.under_p,0)+'</span> <span style="color:var(--dim)">≥'+t.min_under.toFixed(2)+'</span></td>'+
+        '<td style="color:'+confCol(t.conf)+'">'+esc(t.conf)+'</td>'+
+        '<td style="color:var(--dim)">'+esc(t.agent||"")+'</td></tr>';});
+    html+='</table></div><div class="note" style="margin-top:4px">These are your v6 kill-prop projections. Add an OddsPapi key above to turn these into true EV+ signals automatically.</div>';}
   // scan log + matches
   html+='<div class="box" style="margin-top:10px"><span class="lbl">SCAN LOG</span><pre class="health" style="margin-top:6px">'+esc((st.log||[]).slice(0,12).join("\n")||"—")+'</pre></div>';
   m.innerHTML=html;
@@ -1766,9 +1800,11 @@ function renderAuto(m){
       min_conf:$("ap-conf").value,tiers:tiers,
       market_trust:+($("ap-mt").value),max_odds:+($("ap-mo").value)||4.5,
       use_pinnacle:$("ap-pin").checked,use_vlr_odds:$("ap-vlr").checked,
-      kelly_frac:(SET.kellyFrac||0.25),bankroll:(parseFloat(SET.bankStart)||0)+BETS.reduce(function(a,b){return a+betPL(b);},0),currency:(SET.cur||""),
+      include_props:$("ap-props").checked,prop_targets:$("ap-ptg").checked,
+      max_stake_pct:+($("ap-cap").value)||5,kelly_frac:+($("ap-kf").value)||0.25,
+      bankroll:(parseFloat(SET.bankStart)||0)+BETS.reduce(function(a,b){return a+betPL(b);},0),currency:(SET.cur||""),
       notify:{telegram_chat:$("ap-tgc").value.trim(),discord_url:$("ap-dc").value.trim()},
-      providers:{custom_url:$("ap-cu").value.trim()}};
+      providers:{custom_url:$("ap-cu").value.trim(),oddspapi_key:$("ap-op").value.trim()}};
     // keep the board's client-side tempering in sync with the engine setting
     SET.marketTrust=+($("ap-mt").value);lsSet("valev71_set",SET);
     var tok=$("ap-tgt").value.trim();
@@ -2025,6 +2061,11 @@ function ocrPanelHTML(){
     '<div class="note" style="margin:2px 0 6px;line-height:1.8"><b style="color:var(--white)">Fastest &amp; 100% accurate:</b> paste the book page\u2019s <b>text</b> below \u2014 it comes through exact: every player, line, map tag, no misreads ever. <b>PC:</b> Ctrl+A, Ctrl+C on the Player Props page. <b>iPhone:</b> use a one-time <b>\u201cCopy Odds Page\u201d Shortcut</b> (tap ? above for the 2-minute setup) \u2014 then it\u2019s Share \u2192 Copy Odds Page \u2192 paste here. Partial pastes <b>merge</b>, so section-by-section works too.</div>'+
     '<textarea id="odds-paste" placeholder="paste the book\u2019s WHOLE match page here \u2014 player props AND match markets (winner / maps / handicaps / round totals) are read in one go\u2026" style="width:100%;min-height:74px;background:#0b0e18;border:1px solid #2a3050;border-radius:8px;color:var(--white);padding:8px;font-size:12px;font-family:var(--mono)"></textarea>'+
     '<button class="use-btn" id="odds-paste-go" style="margin:6px 0 10px;color:var(--green);border-color:#00e67655">\u26a1 READ THE PASTED ODDS</button>'+
+    '<div style="border-top:1px dashed var(--border);margin:2px 0 8px"></div>'+
+    '<div class="lbl" style="font-size:10px">\ud83d\udd17 or paste a match URL and let the server try to read it</div>'+
+    '<div style="display:flex;gap:6px;margin:4px 0 8px"><input id="odds-url" placeholder="https://\u2026book match page or odds API URL" style="flex:1;font-size:12px">'+
+    '<button class="mini-btn" id="odds-url-go">scan URL</button></div>'+
+    '<div id="odds-url-msg" class="note" style="margin-bottom:6px"></div>'+
     '<div style="border-top:1px dashed var(--border);margin:2px 0 8px"></div>'+
     '<div class="lbl" style="color:var(--violet);font-size:10px">\ud83d\udcf8 or screenshots (fallback \u2014 OCR can misread)</div>';
   if(!ocrOn){
@@ -2596,6 +2637,18 @@ function bindDetail(){
     else OCR.err=null;
     if(ta)ta.value="";
     OCR.busy=false;renderAll();};
+  var ourl=$("odds-url-go");
+  if(ourl)ourl.onclick=async function(){
+    var inp=$("odds-url"),u=inp?inp.value.trim():"",msg=$("odds-url-msg");
+    if(!u){if(msg)msg.textContent="paste a full http(s) URL first";return;}
+    if(msg)msg.innerHTML='<span class="spinner">◌</span> fetching & reading that page…';
+    try{
+      var r=await apiPost("/api/odds/scan-url",{match_id:S.matchId,url:u});
+      var sc=r.scan||{};
+      if(sc.rows&&sc.rows.length){MM.odds=r.stored;if(msg)msg.innerHTML='<span style="color:var(--green)">✓ '+esc(sc.note)+'</span>';renderAll();}
+      else if(msg)msg.innerHTML='<span style="color:var(--amber)">'+esc(sc.note||"nothing read")+'</span>';
+    }catch(e){if(msg)msg.innerHTML='<span style="color:#ff8899">'+esc(e.message)+'</span>';}
+  };
   var opick=$("ocr-pick"),ofile=$("ocr-file");
   if(opick&&ofile){opick.onclick=function(){ofile.click();};
     ofile.onchange=function(){var fs=ofile.files;if(fs&&fs.length)uploadOCRmany(Array.prototype.slice.call(fs));ofile.value="";};}

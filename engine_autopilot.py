@@ -47,16 +47,28 @@ DEFAULT_CFG = {
     "market_trust": 0.5,         # regress model->sharp-fair by this much before
                                  # pricing EV (0 = pure model, 1 = never fight the book)
     "kelly_frac": 0.25,
+    "max_stake_pct": 5,          # hard cap per bet (% of bankroll) — oversizing is
+                                 # how a correct model still goes broke
     "bankroll": 0,               # set from the UI so phone alerts show a stake amount
     "currency": "",
     "use_pinnacle": True,        # auto-pull Pinnacle's public odds board (every market)
     "use_vlr_odds": True,        # use the sponsor moneylines vlr embeds (free)
-    "providers": {"custom_url": ""},
+    "include_props": True,       # price player KILL props too (the v6 strong analysis)
+    "prop_targets": True,        # emit target-price heads-ups for players with no odds
+    "providers": {"custom_url": "", "oddspapi_key": ""},
     "notify": {"telegram_token": "", "telegram_chat": "", "discord_url": "",
                "on_new_ev": True},
 }
 
 _CONF_RANK = {"VERY LOW": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3}
+
+def _kelly_frac(p, odds, kelly_frac, max_pct):
+    """Fractional Kelly, hard-capped at max_pct% of bankroll. Returns the stake
+    fraction (0..max_pct/100)."""
+    if not odds or odds <= 1 or p is None:
+        return 0.0
+    full = (p * odds - 1) / (odds - 1)
+    return round(max(0.0, min(full * kelly_frac, (max_pct or 5) / 100.0)), 4)
 
 
 class Autopilot(object):
@@ -261,7 +273,19 @@ class Autopilot(object):
         # 2. vlr's embedded sponsor moneylines (free — came with the match page)
         if cfg.get("use_vlr_odds") and md.get("book_odds"):
             self.store.put(mid, md["book_odds"], "vlr-embed")
-        # 3. your own odds URL, if set
+        # 3. OddsPapi aggregator (the auto path for PLAYER PROPS, if key set)
+        opkey = (cfg.get("providers") or {}).get("oddspapi_key")
+        if opkey:
+            op = PV.fetch_oddspapi(opkey, {"id": mid, "team1": teams[0]["name"],
+                                           "team2": teams[1]["name"], "ts": md.get("ts")},
+                                   ctx["http_get"])
+            if op["rows"]:
+                self.store.put(mid, op["rows"], "oddspapi")
+                log.append("match %s: oddspapi %d row(s)%s" % (mid, len(op["rows"]),
+                           (" (markets %s)" % ",".join(op["seen_markets"][:8])) if op["seen_markets"] else ""))
+            elif op["error"]:
+                log.append("match %s oddspapi: %s" % (mid, op["error"]))
+        # 4. your own odds URL, if set
         prov = OD.fetch_provider(cfg.get("providers"), {
             "id": mid, "team1": teams[0]["name"], "team2": teams[1]["name"],
             "ts": md.get("ts")}, ctx["http_get"])
@@ -318,26 +342,33 @@ class Autopilot(object):
                 "fair": round(1.0 / p, 3) if p > 0 else None,
                 "book_fair": round(fp, 4) if fp is not None else None,
                 "ev": round(ev, 4), "conf": conf, "note": note,
-                "kelly": round(max(0.0, (p * odds - 1) / (odds - 1))
-                               * cfg.get("kelly_frac", 0.25), 4) if odds > 1 else 0,
+                "kelly": _kelly_frac(p, odds, cfg.get("kelly_frac", 0.25), cfg.get("max_stake_pct", 5)),
             }
             if key not in seen_best or row["ev"] > seen_best[key]["ev"]:
                 seen_best[key] = row
         ev_rows = list(seen_best.values())
 
-        # warm player logs so the kill-prop board is instant when you open the match
-        prefetched = 0
-        if cfg.get("prefetch_players"):
-            for t in teams:
+        # ── PLAYER KILL PROPS — the v6 strong analysis, now in the autopilot ──
+        prefetched, prop_targets = 0, []
+        if cfg.get("prefetch_players") or cfg.get("include_props"):
+            logs = []
+            for ti, t in enumerate(teams):
+                oppname = teams[1 - ti]["name"] if len(teams) > 1 else ""
                 for p in (t.get("roster") or [])[:6]:
                     role = (p.get("role") or "").lower()
                     if role and ("coach" in role or "manager" in role or "inactive" in role or "sub" in role):
                         continue
                     try:
-                        ctx["get_player_log"](p["player_id"], p.get("slug") or "x", 40, 24)
+                        L = ctx["get_player_log"](p["player_id"], p.get("slug") or "x", 40, 24)
                         prefetched += 1
+                        logs.append({"pid": str(p["player_id"]), "player": L.get("player") or p.get("name"),
+                                     "team": t["name"], "opp": oppname, "rows": L.get("rows") or []})
                     except Exception:
                         pass
+            if cfg.get("include_props") and logs:
+                prop_signals, prop_targets = self._price_props(mid, md, teams, model, logs, stored, log)
+                ev_rows.extend(prop_signals)
+                ev_rows.sort(key=lambda r: -(r.get("ev") or 0))
         return {
             "match_id": mid, "teams": [teams[0]["name"], teams[1]["name"]],
             "event": md.get("event") or "", "ts": md.get("ts"), "bo": bo,
@@ -348,8 +379,147 @@ class Autopilot(object):
             "odds_rows": len(stored.get("rows", [])),
             "odds_sources": stored.get("books") or stored.get("sources") or [],
             "ev_rows": ev_rows,
+            "prop_targets": prop_targets,
             "players_prefetched": prefetched,
         }
+
+    def _price_props(self, mid, md, teams, model, logs, stored, log):
+        """Price player KILL props with the v6 engine. Two outputs:
+          - true EV+ signals for any player_kills odds in the store (OddsPapi /
+            paste / URL), gated on confidence, EV, AND the Wilson lower bound so
+            a hot thin sample can't fake it; and
+          - target-price heads-ups for players with no odds (model % + the
+            minimum odds to make each side +EV), so you know what to look for.
+        Every number traces to the player's real box-score rows."""
+        cfg = self.cfg
+        min_rank = _CONF_RANK.get(cfg.get("min_conf") or "MEDIUM", 2)
+        max_odds = float(cfg.get("max_odds") or 4.5)
+        market_trust = float(cfg.get("market_trust", 0.5))
+        # matchup expected rounds (drives the pace nudge) — mean over the maps
+        # the veto will likely land on
+        per_map = model.get("per_map") or {}
+        order = (model.get("maps_order") or [])[:model.get("best_of") or 3]
+        ers = [per_map[m]["exp_rounds"] for m in order if m in per_map]
+        exp_rounds = (sum(ers) / len(ers)) if ers else None
+        strength = MK.build_strength_table(logs)
+        by_pid = {L["pid"]: L for L in logs}
+        name_index = {MK._nrmS(L["player"]): L for L in logs}
+
+        def find_log(row):
+            pl = row.get("player")
+            if not pl:
+                return None
+            n = MK._nrmS(pl)
+            if n in name_index:
+                return name_index[n]
+            for k, L in name_index.items():
+                if k and (k in n or n in k):
+                    return L
+            return None
+
+        signals, targets, seen = [], [], set()
+        locked = bool(model.get("locked_maps"))
+
+        # 1) true EV+ from stored kill-prop odds
+        for r in stored.get("rows", []):
+            if r.get("market") != "player_kills":
+                continue
+            L = find_log(r)
+            odds = r.get("odds")
+            line = r.get("line")
+            if not L or not odds or line is None or odds > max_odds:
+                continue
+            scope = r.get("scope") or "match"
+            map_sel = None
+            if scope.startswith("map") and locked:
+                idx = int(scope[3:]) - 1 if scope[3:].isdigit() else -1
+                if 0 <= idx < len(order):
+                    map_sel = order[idx]
+            pc = MK.prop_p(L["rows"], map_sel, None, line, "kills",
+                           opp_name=L["opp"], exp_rounds=exp_rounds, strength_table=strength)
+            if not pc:
+                continue
+            if _CONF_RANK.get(pc["conf"], 1) < min_rank:
+                continue
+            sel = r.get("sel")
+            side = "OVER" if sel == "over" else "UNDER"
+            p_model = pc["p"] if sel == "over" else 1 - pc["p"]
+            # de-vig fair from this book's own over+under on the same line, if present
+            fp = self._prop_fair(stored, r)
+            p = OD.temper_toward_market(p_model, fp, market_trust)
+            ev = MK.calc_ev(p, odds)
+            rev = MK.prop_robust_ev(side, (p if sel == "over" else 1 - p), pc["effN"], odds)
+            if ev is None or ev < cfg["min_ev"]:
+                continue
+            if rev is None or rev <= 0:            # must survive the Wilson bound
+                continue
+            key = ("player_kills", scope, L["pid"], sel, line)
+            if key in seen:
+                continue
+            seen.add(key)
+            note = "%s on %s · %s" % (side.lower(), pc["agent_use"] or "?", pc["basis"])
+            if pc.get("pace_adj"):
+                note += " · pace %+.0fpp" % pc["pace_adj"]["shift_pp"]
+            if pc.get("str_adj"):
+                note += " · vs-%s %+.0fpp" % (pc["str_adj"]["facing"], pc["str_adj"]["shift_pp"])
+            if not locked and scope.startswith("map"):
+                note += " · map not locked"
+            signals.append({
+                "match_id": mid, "match": "%s vs %s" % (teams[0]["name"], teams[1]["name"]),
+                "event": md.get("event") or "", "ts": md.get("ts"),
+                "market": "player_kills", "scope": scope, "sel": sel,
+                "sel_label": "%s %s" % (L["player"], side),
+                "player": L["player"], "line": line, "odds": odds, "book": r.get("book"),
+                "model_p": round(p_model, 4), "used_p": round(p, 4),
+                "book_fair": round(fp, 4) if fp is not None else None,
+                "ev": round(ev, 4), "robust_ev": round(rev, 4), "conf": pc["conf"], "note": note,
+                "kelly": _kelly_frac(p, odds, cfg.get("kelly_frac", 0.25), cfg.get("max_stake_pct", 5)),
+            })
+
+        # 2) target-price heads-ups for players with no odds
+        if cfg.get("prop_targets"):
+            priced_pids = {L["pid"] for L in logs
+                           if any(r.get("market") == "player_kills" and (find_log(r) or {}).get("pid") == L["pid"]
+                                  for r in stored.get("rows", []))}
+            for L in logs:
+                if L["pid"] in priced_pids or not L["rows"]:
+                    continue
+                kills = sorted((r.get("kills") or 0) for r in L["rows"][:14])
+                if len(kills) < 6:
+                    continue
+                med = kills[len(kills) // 2]
+                line = med - 0.5                      # the natural over line near his median
+                pc = MK.prop_p(L["rows"], None, None, line, "kills",
+                               opp_name=L["opp"], exp_rounds=exp_rounds, strength_table=strength)
+                if not pc or _CONF_RANK.get(pc["conf"], 1) < min_rank:
+                    continue
+                targets.append({
+                    "match_id": mid, "match": "%s vs %s" % (teams[0]["name"], teams[1]["name"]),
+                    "player": L["player"], "line": line, "proj": round(sum(kills) / len(kills), 1),
+                    "over_p": round(pc["p"], 4), "min_over": round(pc["min_over"], 2),
+                    "under_p": round(1 - pc["p"], 4), "min_under": round(pc["min_under"], 2),
+                    "conf": pc["conf"], "agent": pc["agent_use"], "basis": pc["basis"],
+                })
+        if signals or targets:
+            log.append("match %s: %d prop signal(s), %d target(s)" % (mid, len(signals), len(targets)))
+        return signals, targets
+
+    @staticmethod
+    def _prop_fair(stored, row):
+        """De-vig fair for a kill prop from the SAME book's over+under on the same
+        player+line (no cross-book), else None."""
+        want = (row.get("player"), row.get("scope") or "match", row.get("line"), row.get("book"))
+        over = under = None
+        for r in stored.get("rows", []):
+            if r.get("market") != "player_kills":
+                continue
+            if (r.get("player"), r.get("scope") or "match", r.get("line"), r.get("book")) != want:
+                continue
+            if r.get("sel") == "over":
+                over = r.get("odds")
+            elif r.get("sel") == "under":
+                under = r.get("odds")
+        return OD.devig_two_way(over, under) if (over and under) else None
 
     # ── alerts on new EV+ finds ─────────────────────────────────────────────
     def _alert_new(self, queue):
@@ -371,17 +541,21 @@ class Autopilot(object):
         lines = ["\U0001F3AF VALEV — %d new EV+ signal%s:" % (len(fresh), "" if len(fresh) == 1 else "s")]
         for r in fresh[:8]:
             usedp = r.get("used_p", r.get("model_p"))
-            scope = "" if r["scope"] == "match" else (r["scope"] + " ")
-            line = (" %+g" % r["line"]) if r.get("line") is not None else ""
             stake = ""
             if bank > 0 and r.get("kelly"):
                 stake = " · stake %s%s" % (cur, int(round(r["kelly"] * bank)))
             sharp = ""
             if r.get("book_fair") is not None:
-                sharp = " (sharp %.0f%%)" % (r["book_fair"] * 100)
-            lines.append("• %s\n  %s%s %s%s @ %.2f (%s) — %.0f%%%s, EV %+.1f%%, %s%s"
-                         % (r["match"], scope, r["market"].replace("_", " "), r["sel_label"], line,
-                            r["odds"], r.get("book") or "book", usedp * 100, sharp,
-                            r["ev"] * 100, r["conf"], stake))
+                sharp = " (fair %.0f%%)" % (r["book_fair"] * 100)
+            if r.get("market") == "player_kills":
+                pl = (" %g" % r["line"]) if r.get("line") is not None else ""
+                mkt = "\U0001F52B KILLS · %s%s" % (r["sel_label"], pl)   # keiko OVER 14.5
+            else:
+                line = (" %+g" % r["line"]) if r.get("line") is not None else ""
+                scope = "" if r["scope"] == "match" else (r["scope"] + " ")
+                mkt = "%s%s %s%s" % (scope, r["market"].replace("_", " "), r["sel_label"], line)
+            lines.append("• %s\n  %s @ %.2f (%s) — %.0f%%%s, EV %+.1f%%, %s%s"
+                         % (r["match"], mkt, r["odds"], r.get("book") or "book",
+                            usedp * 100, sharp, r["ev"] * 100, r["conf"], stake))
         lines.append("↳ open VALEV, check the receipts, then place it on your book.")
         NT.send_all(ncfg, "\n".join(lines))

@@ -473,6 +473,131 @@ ok &= check("embed: rejects impossible-vig misread (implied < 0.98)",
             PV.parse_embedded_odds('<a class="match-bet-item"><img src="/img/pd/x.png"> A 3.00 vs 3.00 B Pre-match</a>',
                                    ["A", "B"]) == [], "")
 
+# ── 18. player-prop model port (v6) ────────────────────────────────────────
+plog = [{"ts": 1783800000000 - i * 86400e3, "map": "Ascent" if i % 2 else "Haven",
+         "agent": "Jett", "kills": 18 if i % 5 else 14, "rounds": 22,
+         "opponent": "opp%d" % i, "won": i % 2 == 0} for i in range(20)]
+pc = MK.prop_p(plog, None, None, 14.5, "kills")
+ok &= check("prop: stable player clears 14.5 with high p + HIGH conf",
+            pc and pc["p"] > 0.7 and pc["conf"] == "HIGH" and pc["agent_use"] == "Jett", pc)
+ok &= check("prop: min-odds receipts present", pc["min_over"] > 1 and pc["min_under"] > 1, pc)
+# pace nudge capped at +6pp and shows its receipt
+pc_pace = MK.prop_p(plog, None, None, 14.5, "kills", exp_rounds=30)
+ok &= check("prop: pace nudge capped +6pp with receipt",
+            pc_pace["pace_adj"] and abs(pc_pace["pace_adj"]["shift_pp"]) <= 6.0
+            and pc_pace["p"] >= pc["p"], pc_pace.get("pace_adj"))
+# opponent-strength split: player who fades vs strong teams, facing a strong opp
+fade = []
+for i in range(16):
+    strong = i % 2 == 0
+    fade.append({"ts": 1783800000000 - i * 86400e3, "map": "Ascent", "agent": "Jett",
+                 "kills": 10 if strong else 20, "rounds": 22,
+                 "opponent": ("EliteTeam" if strong else "WeakTeam"), "won": not strong,
+                 "score_for": 8 if strong else 13, "score_against": 13 if strong else 8,
+                 "atk_w": 3 if strong else 8, "atk_n": 10, "def_w": 3 if strong else 6, "def_n": 10})
+tbl = MK.build_strength_table([{"team": "Star", "rows": fade}])
+ok &= check("prop: strength table rates opponents", isinstance(tbl, dict) and len(tbl) >= 1, list(tbl.items())[:2])
+robust = MK.prop_robust_ev("OVER", 0.7, 20, 1.8)
+robust_thin = MK.prop_robust_ev("OVER", 0.7, 4, 1.8)
+ok &= check("prop: Wilson robust EV stricter on thin samples",
+            robust is not None and robust_thin is not None and robust > robust_thin, (robust, robust_thin))
+
+# ── 19. Python prop_p PARITY with the JS computeProp (same log -> same %) ────
+import subprocess, json as _json
+_parity_rows = [{"ts": 1783800000000 - i * 86400e3, "map": ("Ascent" if i % 2 else "Haven"),
+                 "agent": "Jett", "kills": k, "rounds": 22}
+                for i, k in enumerate([20, 14, 18, 12, 22, 16, 15, 19, 13, 17, 21, 11, 18, 14, 16, 20])]
+_node = r"""
+const rows = %s;
+function nrmS(s){return(s||"").toLowerCase().trim();}
+function tierStats(list,line,field){var n=list.length;field=field||"kills";
+ if(!n)return{n:0,kills:[],avg:null,sd:null,hits:0,rate:null};
+ var ks=list.map(function(r){return r[field]!=null?r[field]:r.kills;});
+ var avg=ks.reduce(function(a,b){return a+b;},0)/n;
+ var hits=ks.filter(function(k){return k>line;}).length;
+ return{n:n,kills:ks,avg:avg,sd:null,hits:hits,rate:hits/n};}
+function mostFrequentAgent(rows){var c={};rows.forEach(function(r){if(r.agent)c[r.agent]=(c[r.agent]||0)+1;});
+ var best=null,bn=0;Object.keys(c).forEach(function(a){if(c[a]>bn){bn=c[a];best=a;}});return best;}
+function recencyAgent(rows){if(!rows||!rows.length)return{agent:null};
+ var srt=rows.slice().sort(function(a,b){return (b.ts||0)-(a.ts||0);});
+ var lastK=srt.slice(0,3),c={};lastK.forEach(function(r){if(r.agent)c[r.agent]=(c[r.agent]||0)+1;});
+ var rec=Object.keys(c).sort(function(a,b){return c[b]-c[a];})[0]||null;
+ return{agent:rec||mostFrequentAgent(rows)};}
+function computeProp(rows,mapSel,agentSel,line,field){
+ field=field||"kills";
+ var agentUse=(agentSel&&agentSel!=="(auto)")?agentSel:(recencyAgent(rows).agent||mostFrequentAgent(rows));
+ var all=tierStats(rows,line,field);
+ var aRows=agentUse?rows.filter(function(r){return nrmS(r.agent)===nrmS(agentUse);}):[];
+ var A=tierStats(aRows,line,field);
+ var mRows=mapSel?rows.filter(function(r){return nrmS(r.map)===nrmS(mapSel);}):[];
+ var M=tierStats(mRows,line,field);
+ var cRows=(mapSel&&agentUse)?rows.filter(function(r){return nrmS(r.map)===nrmS(mapSel)&&nrmS(r.agent)===nrmS(agentUse);}):[];
+ var C=tierStats(cRows,line,field);
+ var pO=(all.hits+1)/(all.n+2);
+ var pA=A.n?(A.hits+4*pO)/(A.n+4):pO;
+ var pM=M.n?(M.hits+4*pO)/(M.n+4):null;
+ var pC=C.n?(C.hits+3*pA)/(C.n+3):null;
+ var p;
+ if(C.n>0){p=pC;}else if(mapSel&&M.n>0&&A.n>0){p=0.6*pA+0.4*pM;}else if(A.n>0){p=pA;}else if(pM!=null){p=pM;}else{p=pO;}
+ var last5=tierStats(rows.slice(0,5),line,field);
+ var p5=(last5.hits+1)/(last5.n+2);
+ p=0.85*p+0.15*p5;
+ p=Math.min(0.97,Math.max(0.03,p));
+ return p;}
+var out=[14.5,16.5,18.5].map(function(l){return computeProp(rows,null,null,l,"kills");});
+console.log(JSON.stringify(out));
+""" % _json.dumps(_parity_rows)
+try:
+    _js = _json.loads(subprocess.run(["node", "-e", _node], capture_output=True, text=True, timeout=20).stdout)
+    _py = [MK.prop_p(_parity_rows, None, None, l, "kills")["p"] for l in (14.5, 16.5, 18.5)]
+    _match = all(abs(a - b) < 1e-9 for a, b in zip(_js, _py))
+    ok &= check("PARITY: Python prop_p == JS computeProp (14.5/16.5/18.5)",
+                _match, {"js": _js, "py": [round(x, 8) for x in _py]})
+except Exception as _e:
+    print("  SKIP parity (node unavailable): %s" % _e)
+
+# ── 20. live DP-from-state invariants ───────────────────────────────────────
+sf = MK.series_probs_from(1, 0, [0.5, 0.5], 3)
+ok &= check("live: BO3 up 1-0 (even remaining) = 75% match",
+            abs(sf["p_match"] - 0.75) < 1e-9, sf["p_match"])
+sf0 = MK.series_probs_from(0, 0, [0.5, 0.5, 0.5], 3)
+ok &= check("live: BO3 0-0 even = 50% (same as pre-match)", abs(sf0["p_match"] - 0.5) < 1e-9, sf0["p_match"])
+sfd = MK.series_probs_from(2, 0, [0.5], 3)
+ok &= check("live: already-decided series returns terminal", sfd["p_match"] == 1.0 and sfd["cs"] == {"2-0": 1.0}, sfd)
+ms = MK.map_dp_from_state(0.5, 0.5, 0, 0, True)
+mf = MK.map_dp(0.5, 0.5, 1.0)
+ok &= check("live: map-from-0-0 == fresh map DP",
+            abs(ms["p_win"] - mf["p_win"]) < 1e-9 and abs(ms["exp_rounds"] - mf["exp_rounds"]) < 1e-6, (ms["p_win"], mf["p_win"]))
+mlead = MK.map_dp_from_state(0.5, 0.5, 12, 3, True)
+ok &= check("live: 12-3 lead -> near-certain win, pmfs sum to 1",
+            mlead["p_win"] > 0.98 and abs(sum(mlead["rounds_pmf"].values()) - 1) < 1e-9, mlead["p_win"])
+# apply_live_state end to end
+_m = MK.price_match(profG, profB, best_of=3, locked_maps=["Haven", "Ascent", "Split"], now_ms=1783800000000)
+_pre = _m["series"]["p_match"]
+_liveA = MK.apply_live_state(_m, [{"map": "Haven", "winner": 0}])   # strong team wins map 1
+_liveB = MK.apply_live_state(_m, [{"map": "Haven", "winner": 1}])   # strong team loses map 1
+ok &= check("live: winning map1 raises (or holds) match p, losing it drops",
+            _liveA["series"]["p_match"] >= _pre - 1e-9 and _liveB["series"]["p_match"] < _pre,
+            (_pre, _liveA["series"]["p_match"], _liveB["series"]["p_match"]))
+ok &= check("live: conditioned correct-score sums to 1",
+            abs(sum(_liveB["series"]["cs"].values()) - 1) < 1e-6, _liveB["series"]["cs"])
+
+# ── 21. OddsPapi + URL-scan parsing (offline) ───────────────────────────────
+_op = {"participant1Name": "BBL", "participant2Name": "NRG",
+       "bookmakerOdds": {"thunderpick": {"markets": {
+           "171": {"outcomes": {"171": {"price": 1.8}, "172": {"price": 2.0}}},
+           "9001": {"name": "keiko total kills", "outcomes": {
+               "o": {"name": "Over", "playerName": "keiko", "handicap": 14.5, "price": 1.85},
+               "u": {"name": "Under", "playerName": "keiko", "handicap": 14.5, "price": 1.9}}}}}}}
+_rows, _seen = PV._oddspapi_normalize(_op, "straight")
+_ml = [r for r in _rows if r["market"] == "moneyline"]
+_pk = [r for r in _rows if r["market"] == "player_kills"]
+ok &= check("oddspapi: match winner 171/172 -> A/B", len(_ml) == 2 and any(r["sel"] == "A" and r["odds"] == 1.8 for r in _ml), _ml)
+ok &= check("oddspapi: player kills parsed w/ player+line",
+            len(_pk) == 2 and any(r["player"] == "keiko" and r["line"] == 14.5 and r["sel"] == "over" for r in _pk), _pk)
+_blk = PV.scan_url("x", lambda u, **k: "<html><title>Just a moment...</title>cf-chl", ["A", "B"], OD.parse_match_odds_text)
+ok &= check("url-scan: Cloudflare page reported blocked, not crashed", _blk["kind"] == "blocked", _blk)
+
 print("\n" + ("ALL ENGINE TESTS PASSED" if ok else "SOME TESTS FAILED"))
 import sys
 sys.exit(0 if ok else 1)

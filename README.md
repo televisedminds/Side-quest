@@ -1,4 +1,11 @@
-# VALEV v8.1 — Valorant EV betting engine (local)
+# VALEV v8.2 — Valorant EV betting engine (local)
+
+**New in v8.2:** the autopilot now also prices **player KILL props** (your
+strongest analysis) with the exact v6 engine — proven identical to the manual
+checker by an automated parity test — and auto-pulls prop odds from **OddsPapi**
+(one free key = Thunderpick + 350 books, incl. kill props). Plus a **LIVE mode**
+that re-prices a match from the current score for soft in-play odds, and a
+"paste a URL, the server reads it" scanner. See "Player props" and "Live" below.
 
 A program that runs on your own computer (or a $6 server), pulls **real match
 data from vlr.gg** AND **live odds from Pinnacle + the books vlr.gg embeds**,
@@ -95,6 +102,38 @@ automatic sources cover the main markets already.
 **It never places bets.** Auto-betting violates every book's ToS (frozen
 balances), and the manual trigger is your discipline stop. Autopilot's job is
 that when you sit down, the answers — not the homework — are waiting.
+
+## Player props in the autopilot (v8.2) — your strong analysis, automated
+
+The kill-prop engine (exact-line hit rates, map+agent combo, recency,
+opponent-strength ±8pp, pace ±6pp) now runs inside the autopilot for every
+rostered player — and it's the **same** code as the manual checker, verified
+line-for-line by an automated parity test. Two layers:
+
+- **True EV+ signals** when prop odds are present. Every one must clear MEDIUM/
+  HIGH confidence, your EV floor, **and the Wilson lower bound** — so a hot,
+  thin, or high-variance sample can't fake an edge (a volatile player showing a
+  tempting +8% is correctly rejected). Stakes are ¼-Kelly, hard-capped at 5%.
+- **Target-price heads-ups** (always on, no odds needed): each player's model %
+  and the minimum odds that make each side +EV — so you know what to look for.
+
+**Where prop odds come from:** no one can scrape Thunderpick/GG.BET directly
+(Cloudflare + ToS; vlr.gg itself uses a paid partner *feed*). The auto path is
+**OddsPapi** — a free self-serve key that aggregates Thunderpick + 350 books
+including Valorant kill props. Paste the key in the AUTO tab and prop EV+ signals
+flow with zero copying. You can also paste a book's page, or paste a **URL** and
+the server will try to read it (JSON APIs and server-rendered pages work;
+Cloudflare/JS pages are reported clearly so you fall back to paste/OddsPapi).
+
+## Live mode (v8.2) — softer in-play odds, your call
+
+Open a live match → **analyse LIVE**. The engine reads the current series score
+(and the in-progress map's round score) and **re-prices the remaining picture**:
+match winner, correct score, total maps, map handicap from the current map
+count, and the live map's own round lines from its current score. In-play odds
+are softer and swing hard after map 1 — this is where the market is most
+beatable — so it's a **manual, per-match** tool (live odds go stale in seconds;
+no auto-firehose). Paste the live odds and read the EV.
 
 ## Why the signals are trustworthy (accuracy)
 

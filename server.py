@@ -950,7 +950,35 @@ def search_players(q):
     html, _ = cached_fetch(url, "search")
     return parse_player_search(html)
 
-def get_match_model(match_id, locked_maps=None, want_matches=12):
+def extract_live_state(md):
+    """From a live match page: which maps are already decided (and who won), and
+    the in-progress map's round score + current side. Returns (decided, current)
+    or (None, None) when nothing is live/decided yet. Team index 0 = team A."""
+    maps = md.get("maps") or []
+    decided, current = [], None
+    for g in maps:
+        sc = g.get("score")
+        nm = g.get("map")
+        if not sc or None in sc or not nm:
+            continue
+        if sc[0] >= 13 or sc[1] >= 13:
+            decided.append({"map": nm, "winner": 0 if sc[0] > sc[1] else 1})
+        elif (sc[0] + sc[1]) > 0:
+            # in-progress: infer whose turn it is to attack from the last round's side
+            a_att = True
+            det = g.get("rounds_detail") or []
+            if det:
+                n, w, side, _m = det[-1]
+                # side is the WINNER's side on that round; next round keeps halves
+                nxt_rnd = (sc[0] + sc[1]) + 1
+                first_half = nxt_rnd <= 12
+                sf = g.get("sides_first_half") or [None, None]
+                if sf[0] in ("atk", "def"):
+                    a_att = (sf[0] == "atk") if first_half else (sf[0] == "def")
+            current = {"map": nm, "a_rounds": sc[0], "b_rounds": sc[1], "a_on_attack": a_att}
+    return (decided or None), current
+
+def get_match_model(match_id, locked_maps=None, want_matches=12, live=False):
     """Fetch both teams' round-level data and price every match/map market."""
     md = get_match(match_id, with_rosters=False)
     teams = md.get("teams") or []
@@ -975,6 +1003,13 @@ def get_match_model(match_id, locked_maps=None, want_matches=12):
          "misses": len(trA.get("misses") or [])},
         {"matches_scanned": trB.get("matches_scanned"), "maps": len(trB.get("maps") or []),
          "misses": len(trB.get("misses") or [])}]
+    # live: re-price from the current score (softer live odds, real remaining picture)
+    if live:
+        decided, current = extract_live_state(md)
+        if decided or current:
+            model = MK.apply_live_state(model, decided or [], current)
+            model["match"] = model.get("match") or {}
+            model["match_id"] = str(match_id)
     # auto-pull odds so the board shows EV immediately, no paste required
     apcfg = AUTOPILOT.cfg if "AUTOPILOT" in globals() else {}
     model["odds_status"] = ingest_auto_odds(
@@ -1520,7 +1555,7 @@ def ocr_parse_board(image_bytes):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "VALEV/8.1"
+    server_version = "VALEV/8.2"
 
     def log_message(self, fmt, *args):
         sys.stdout.write("  [%s] %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
@@ -1652,6 +1687,21 @@ document.getElementById("f").onsubmit=function(ev){
                 stored = AUTOPILOT.store.put(mid, parsed["rows"], str(payload.get("book") or "paste"))
                 return self._send(200, {"parsed": parsed, "stored": stored,
                                         "teams": tnames})
+            if path == "/api/odds/scan-url":
+                mid = str(payload.get("match_id") or "").strip()
+                url = (payload.get("url") or "").strip()
+                if not mid or not url.lower().startswith(("http://", "https://")):
+                    return self._err("need match_id and a full http(s) URL", 400)
+                try:
+                    md = get_match(mid, with_rosters=False)
+                    tnames = [t["name"] for t in (md.get("teams") or [])]
+                except Exception:
+                    tnames = payload.get("teams") or []
+                res = PV.scan_url(url, http_get, tnames, OD.parse_match_odds_text)
+                stored = None
+                if res.get("rows"):
+                    stored = ODDS_STORE.put(mid, res["rows"], "url-scan")
+                return self._send(200, {"scan": res, "stored": stored, "teams": tnames})
             if path == "/api/odds/manual":
                 mid = str(payload.get("match_id") or "").strip()
                 rows = payload.get("rows") or []
@@ -1766,7 +1816,7 @@ document.getElementById("f").onsubmit=function(ev){
                 except Exception as e:
                     net = {"ok": False, "detail": str(e)}
                 return self._send(200, {
-                    "engine": "VALEV v8.1 local", "python": sys.version.split()[0],
+                    "engine": "VALEV v8.2 local", "python": sys.version.split()[0],
                     "autopilot": {"enabled": bool(AUTOPILOT.cfg.get("enabled")),
                                   "busy": AUTOPILOT.busy,
                                   "scanned_at": AUTOPILOT.state.get("scanned_at"),
@@ -1808,7 +1858,8 @@ document.getElementById("f").onsubmit=function(ev){
                 locked = [m.strip().title() for m in (q.get("maps") or "").split(",") if m.strip()]
                 return self._send(200, get_match_model(
                     q["id"], locked_maps=locked or None,
-                    want_matches=max(6, min(int(q.get("n", 12)), 25))))
+                    want_matches=max(6, min(int(q.get("n", 12)), 25)),
+                    live=(q.get("live") in ("1", "true", "yes"))))
             if route == "/api/odds":
                 if not q.get("match"):
                     return self._err("missing ?match=", 400)
